@@ -1,23 +1,28 @@
 import multer from "multer";
 import path from "path";
+import fs from "fs";
 
-// Allowed MIME type prefixes
-const allowedPrefixes = ["image/", "video/", "application/pdf", "audio/"];
+// Allowed MIME type prefixes (includes application/octet-stream for encrypted payloads)
+const allowedPrefixes = [
+  "image/",
+  "video/",
+  "audio/",
+  "application/",
+  "text/",
+];
 
 const fileFilter = (req, file, cb) => {
-  // 1. Check if MIME type is allowed
   const isAllowed = allowedPrefixes.some((prefix) =>
     file.mimetype.startsWith(prefix)
   );
 
   if (!isAllowed) {
     return cb(
-      new Error("Invalid file type. Allowed: Images, Videos, PDFs, and Audio files."),
+      new Error("Invalid file type. Allowed: Images, Videos, PDFs, Encrypted Blobs, Audio, and Text files."),
       false
     );
   }
 
-  // 2. Check size limits per type from Content-Length header
   const fileSize = parseInt(req.headers["content-length"] || "0", 10);
   const isVideo = file.mimetype.startsWith("video/");
 
@@ -35,10 +40,22 @@ const fileFilter = (req, file, cb) => {
   cb(null, true);
 };
 
+const getUploadTempDir = () => {
+  const tempDir = process.cwd().endsWith("backend")
+    ? path.join(process.cwd(), "uploads", "temp")
+    : path.join(process.cwd(), "backend", "uploads", "temp");
+  if (!fs.existsSync(tempDir)) {
+    fs.mkdirSync(tempDir, { recursive: true });
+  }
+  return tempDir;
+};
+
 export const upload = multer({
-  dest: path.join(process.cwd(), "backend", "uploads", "temp"),
+  dest: getUploadTempDir(),
   limits: {
     fileSize: 2 * 1024 * 1024 * 1024, // Outer cap set to 2 GB
   },
   fileFilter,
 });
+
+export default upload;

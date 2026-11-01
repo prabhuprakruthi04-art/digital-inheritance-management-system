@@ -4,25 +4,36 @@ import DocumentPreview from "./DocumentPreview";
 export default function FileCard({ document, onDelete }) {
   const [showPreview, setShowPreview] = useState(false);
 
+  const ipfsUrl =
+    document.url ||
+    document.ipfsGatewayUrl ||
+    (document.ipfsCid ? `https://gateway.pinata.cloud/ipfs/${document.ipfsCid}` : null) ||
+    (document.cid ? `https://gateway.pinata.cloud/ipfs/${document.cid}` : null);
+
+  const cid = document.ipfsCid || document.cid;
+
   return (
     <>
       <div className="bg-white border rounded-xl p-5 shadow-sm hover:shadow-md transition">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="font-semibold truncate">
-              {document.name}
+            <h3 className="font-semibold truncate text-gray-900">
+              {document.name || document.title || document.originalFileName || "Encrypted Document"}
             </h3>
 
             <p className="text-sm text-gray-500 mt-1">
-              {document.mimeType || "Unknown file type"}
+              {document.mimeType || "application/pdf"}
             </p>
+
+            {cid && (
+              <p className="text-xs font-mono text-indigo-600 truncate mt-1.5 bg-indigo-50 px-2 py-0.5 rounded">
+                CID: {cid}
+              </p>
+            )}
 
             {document.createdAt && (
               <p className="text-xs text-gray-400 mt-2">
-                Uploaded{" "}
-                {new Date(
-                  document.createdAt
-                ).toLocaleDateString()}
+                Uploaded {new Date(document.createdAt).toLocaleDateString()}
               </p>
             )}
           </div>
@@ -31,24 +42,26 @@ export default function FileCard({ document, onDelete }) {
         <div className="flex gap-3 mt-5">
           <button
             onClick={() => setShowPreview(true)}
-            className="px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+            className="px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 text-sm font-medium cursor-pointer"
           >
-            View
+            Preview
           </button>
 
-          <a
-            href={document.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-4 py-2 rounded-lg border hover:bg-gray-50"
-          >
-            Open
-          </a>
+          {ipfsUrl && (
+            <a
+              href={ipfsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-4 py-2 rounded-lg border hover:bg-gray-50 text-sm font-medium text-gray-700 flex items-center gap-1"
+            >
+              Pinata IPFS ↗
+            </a>
+          )}
 
           {onDelete && (
             <button
-              onClick={() => onDelete(document._id)}
-              className="px-4 py-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100"
+              onClick={() => onDelete(document._id || document.id)}
+              className="px-4 py-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 text-sm font-medium cursor-pointer"
             >
               Delete
             </button>
@@ -58,7 +71,7 @@ export default function FileCard({ document, onDelete }) {
 
       {showPreview && (
         <DocumentPreview
-          document={document}
+          document={{ ...document, url: ipfsUrl }}
           onClose={() => setShowPreview(false)}
         />
       )}

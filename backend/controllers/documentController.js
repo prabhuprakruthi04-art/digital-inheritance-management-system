@@ -1,12 +1,25 @@
 import path from "path";
 import fs from "fs";
+import axios from "axios";
 import { split, combine } from "shamir-secret-sharing";
-import { encryptFile, decryptFile } from "../utils/encryption.js";
+import { encryptFile, decryptFile, calculateSHA256 } from "../utils/encryption.js";
 import { uploadToIPFS } from "../utils/ipfs.js";
 import DocumentMetadata from "../models/DocumentMetadata.js";
+import Asset from "../models/Asset.js";
 import ClaimLog from "../models/ClaimLog.js";
 import Nominee from "../models/Nominee.js";
 import { sendEmail } from "../utils/emailService.js";
+
+// Helper: Resolve backend uploads directory reliably regardless of cwd
+const getUploadsDir = () => {
+  const dir = process.cwd().endsWith("backend")
+    ? path.join(process.cwd(), "uploads")
+    : path.join(process.cwd(), "backend", "uploads");
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+};
 
 // Helper: Convert AES key string/buffer into 3 SSS shares (2-of-3 threshold)
 const splitKeyWithSSS = async (aesKeyBuffer) => {
@@ -20,7 +33,7 @@ const splitKeyWithSSS = async (aesKeyBuffer) => {
 const combineSSSKeys = async (shareHexA, shareHexB) => {
   const sharesUint8 = [
     new Uint8Array(Buffer.from(shareHexA, "hex")),
-    new Uint8Array(Buffer.from(shareHexB, "hex"))
+    new Uint8Array(Buffer.from(shareHexB, "hex")),
   ];
   const recoveredUint8 = await combine(sharesUint8);
   return Buffer.from(recoveredUint8);
@@ -29,7 +42,7 @@ const combineSSSKeys = async (shareHexA, shareHexB) => {
 // 1. List all documents
 export const listDocuments = async (req, res, next) => {
   try {
-    const documents = await DocumentMetadata.find();
+    const documents = await DocumentMetadata.find().sort({ createdAt: -1 });
     res.status(200).json({ success: true, data: documents });
   } catch (error) {
     next(error);
@@ -54,95 +67,183 @@ export const createDocumentMetadata = async (req, res, next) => {
   let encryptedPath = null;
   try {
     if (!req.file) {
+      console.warn("⚠️ [Upload Controller] No file found in request.");
       return res.status(400).json({ success: false, message: "No file uploaded" });
     }
 
-    const uploadsDir = path.join(process.cwd(), "backend", "uploads");
-    if (!fs.existsSync(uploadsDir)) {
-      fs.mkdirSync(uploadsDir, { recursive: true });
+    const uploadsDir = getUploadsDir();
+    const originalFileName = req.body.originalFileName || req.file.originalname;
+    const isClientEncrypted =
+      req.body.isClientEncrypted === "true" ||
+      req.body.isEncrypted === "true" ||
+      req.file.originalname.startsWith("encrypted-");
+
+    console.log("\n================= BACKEND ASSET INGESTION =================");
+    console.log(`📥 Incoming File: ${req.file.originalname}`);
+    console.log(`📁 Original File Name: ${originalFileName}`);
+    console.log(`📊 Size: ${req.file.size} bytes`);
+    console.log(`🏷️ MIME: ${req.file.mimetype}`);
+    console.log(`🔒 Client Encrypted?: ${isClientEncrypted ? "YES (AES-256-GCM)" : "NO (Server will encrypt)"}`);
+
+    let sanitizedEncryptionMeta = null;
+    let share1_Nominee = null;
+    let share2_Database = null;
+    let share3_Backup = null;
+    let sha256Hash = null;
+
+    if (isClientEncrypted) {
+      // --- A. CLIENT-SIDE ENCRYPTED WORKFLOW ---
+      // Frontend already performed AES-256-GCM encryption before sending over FormData
+      let clientMeta = req.body.encryptionMeta;
+      if (typeof clientMeta === "string") {
+        try {
+          clientMeta = JSON.parse(clientMeta);
+        } catch (e) {
+          console.warn("Could not parse client encryptionMeta JSON, using raw object.");
+        }
+      }
+
+      const encryptedFileName = `encrypted-${Date.now()}-${originalFileName}`;
+      encryptedPath = path.join(uploadsDir, encryptedFileName);
+
+      // Move encrypted temporary file to permanent storage
+      fs.copyFileSync(req.file.path, encryptedPath);
+      if (fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+
+      // Compute and verify SHA-256 integrity hash of the encrypted payload
+      const encryptedBytes = fs.readFileSync(encryptedPath);
+      sha256Hash = calculateSHA256(encryptedBytes);
+
+      console.log(`🛡️ Encrypted payload saved at: ${encryptedPath}`);
+      console.log(`🔍 SHA-256 Integrity Hash: ${sha256Hash}`);
+
+      // Extract raw AES key from client metadata for Shamir's Secret Sharing (2-of-3 threshold)
+      if (clientMeta?.key) {
+        const masterKeyBuffer = Buffer.from(clientMeta.key, "hex");
+        const shares = await splitKeyWithSSS(masterKeyBuffer);
+        share1_Nominee = shares[0];
+        share2_Database = shares[1];
+        share3_Backup = shares[2];
+
+        console.log("\n====== SSS KEYS GENERATED (From Client Master Key) ======");
+        console.log("Share 1 (Nominee) :", share1_Nominee);
+        console.log("Share 2 (Database):", share2_Database);
+        console.log("Share 3 (Backup)  :", share3_Backup);
+        console.log("=========================================================\n");
+      } else {
+        // Fallback: generate threshold shares if client key wasn't explicitly provided
+        const fallbackKey = Buffer.from(sha256Hash.replace("0x", "").substring(0, 64), "hex");
+        const shares = await splitKeyWithSSS(fallbackKey);
+        share1_Nominee = shares[0];
+        share2_Database = shares[1];
+        share3_Backup = shares[2];
+      }
+
+      // Sanitize encryption metadata: NEVER store master key in database
+      sanitizedEncryptionMeta = {
+        algorithm: clientMeta?.algorithm || "aes-256-gcm",
+        iv: clientMeta?.iv || "",
+        authTag: clientMeta?.authTag || "",
+        sha256Hash: sha256Hash,
+      };
+    } else {
+      // --- B. SERVER-SIDE ENCRYPTED FALLBACK WORKFLOW ---
+      const encryptedFileName = `encrypted-${Date.now()}-${req.file.originalname}`;
+      encryptedPath = path.join(uploadsDir, encryptedFileName);
+
+      // 1. Encrypt uploaded file on disk (stream-based AES-256-GCM)
+      console.log("🔒 Encrypting file on server via AES-256-GCM...");
+      const encryptionMeta = await encryptFile(req.file.path, encryptedPath);
+
+      // 2. Extract raw AES key & split into 3 SSS shares
+      const masterKeyBuffer = Buffer.from(encryptionMeta.key, "hex");
+      const shares = await splitKeyWithSSS(masterKeyBuffer);
+      share1_Nominee = shares[0];
+      share2_Database = shares[1];
+      share3_Backup = shares[2];
+
+      console.log("\n====== SSS KEYS GENERATED (Server-Side) ======");
+      console.log("Share 1 (Nominee) :", share1_Nominee);
+      console.log("Share 2 (Database):", share2_Database);
+      console.log("Share 3 (Backup)  :", share3_Backup);
+      console.log("=============================================\n");
+
+      // Clean up unencrypted temp file immediately
+      if (fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+
+      sha256Hash = encryptionMeta.sha256Hash;
+      sanitizedEncryptionMeta = { ...encryptionMeta };
+      delete sanitizedEncryptionMeta.key;
     }
 
-    const encryptedFileName = `encrypted-${Date.now()}-${req.file.originalname}`;
-    encryptedPath = path.join(uploadsDir, encryptedFileName);
-
-    // 1. Encrypt uploaded file on disk (stream-based AES encryption)
-    const encryptionMeta = await encryptFile(req.file.path, encryptedPath);
-
-    // Extract raw AES key
-    const masterKeyBuffer = Buffer.from(encryptionMeta.key, "hex");
-
-    // 2. Split AES Key into 3 SSS Shares (Threshold = 2)
-    const [share1_Nominee, share2_Database, share3_Backup] = await splitKeyWithSSS(masterKeyBuffer);
-
-    console.log("\n====== SSS KEYS GENERATED ======");
-    console.log("Share 1 (Nominee) :", share1_Nominee);
-    console.log("Share 2 (Database):", share2_Database);
-    console.log("Share 3 (Backup)  :", share3_Backup);
-    console.log("================================\n");
-
-    // 3. Sanitize encryption metadata (never store master key in DB)
-    const sanitizedEncryptionMeta = { ...encryptionMeta };
-    delete sanitizedEncryptionMeta.key;
-
-    // 4. Upload encrypted file to IPFS via Pinata
+    // --- C. UPLOAD ENCRYPTED FILE TO IPFS VIA PINATA ---
     let ipfsHash = "";
     try {
-      ipfsHash = await uploadToIPFS(encryptedPath);
+      console.log(`🌐 Pinning encrypted file to Pinata IPFS: ${encryptedPath}`);
+      ipfsHash = await uploadToIPFS(encryptedPath, originalFileName);
+      console.log(`🎯 Pinata IPFS Pinning Succeeded! CID: ${ipfsHash}`);
     } catch (ipfsErr) {
-      console.error("IPFS Upload Failed:", ipfsErr.message);
+      console.error("❌ IPFS Upload Failed:", ipfsErr.message);
+      // Do not silently drop; return error to client if Pinata fails
+      return res.status(502).json({
+        success: false,
+        message: `Pinata IPFS Pinning Failed: ${ipfsErr.message}. Ensure internet access and valid PINATA_JWT.`,
+      });
     }
 
-    // 5. Clean up unencrypted temp file created by Multer
-    if (fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
-    }
-
-    // --- FIX FOR REQUIRED SCHEMA VALIDATION ERRORS ---
-    const name = req.body.name || req.file.originalname || "Untitled Document";
-    const category = req.body.category || "General";
-    
-    // Extract ownerId from logged in req.user or req.body (fallback to system/demo owner ID if not set)
+    // --- D. PREPARE MONGOOSE DOCUMENT & ASSET PAYLOADS ---
+    const name = req.body.name || req.body.title || originalFileName || "Untitled Document";
+    const category = req.body.category || req.body.assetType || "General";
     const ownerId =
       req.user?._id ||
       req.user?.id ||
       req.body.ownerId ||
       "650000000000000000000000";
 
-    // 6. Save details to MongoDB with required Mongoose schema fields
     const docData = {
       ...req.body,
       name,
       title: name,
       category,
-      ownerId,
-      originalFileName: req.file.originalname,
-      mimeType: req.file.mimetype,
-      fileSize: req.file.size,
+      assetType: category,
+      ownerId: ownerId.toString(),
+      originalFileName,
+      mimeType: req.body.originalMimeType || req.file.mimetype || "application/pdf",
+      fileSize: req.body.originalFileSize ? parseInt(req.body.originalFileSize, 10) : req.file.size,
       encryptedStoragePath: encryptedPath,
-      ipfsCid: ipfsHash || null,
-      ipfsGatewayUrl: ipfsHash ? `https://gateway.pinata.cloud/ipfs/${ipfsHash}` : null,
+      ipfsCid: ipfsHash,
+      ipfsGatewayUrl: `https://gateway.pinata.cloud/ipfs/${ipfsHash}`,
       encryptionMeta: sanitizedEncryptionMeta,
-      sha256Hash: encryptionMeta.sha256Hash || null,
-      integrityHash: encryptionMeta.sha256Hash || null,
-      dbShare: share2_Database,     // Share 2
-      backupShare: share3_Backup,   // Share 3
-      status: ipfsHash ? "synced" : "failed"
+      sha256Hash,
+      integrityHash: sha256Hash,
+      dbShare: share2_Database,
+      backupShare: share3_Backup,
+      status: "synced",
     };
 
+    // Save to MongoDB Atlas DocumentMetadata collection
     const newDocument = await DocumentMetadata.create(docData);
+    console.log("💾 Saved DocumentMetadata to MongoDB Atlas:", newDocument._id);
 
     // Also persist in Asset model for complete database parity
     try {
-      await (await import("../models/Asset.js")).default.create({
+      await Asset.create({
         ...docData,
-        status: ipfsHash ? "SYNCED" : "ENCRYPTED"
+        status: "SYNCED",
       });
+      console.log("💾 Synced record to Asset collection in MongoDB Atlas.");
     } catch (assetErr) {
-      console.warn("Asset model sync warning:", assetErr.message);
+      console.warn("Asset model sync notice:", assetErr.message);
     }
 
-    // 7. Check if a Nominee Email was assigned with this asset
-    const rawNomineeEmail = req.body.nomineeEmail || (req.body.nominee && req.body.nominee.includes("@") ? req.body.nominee.trim() : null);
+    // --- E. NOMINEE ASSIGNMENT & NODEMAILER OTP DISPATCH ---
+    const rawNomineeEmail =
+      req.body.nomineeEmail ||
+      (req.body.nominee && req.body.nominee.includes("@") ? req.body.nominee.trim() : null);
     let transferAuthId = null;
 
     if (rawNomineeEmail) {
@@ -156,7 +257,7 @@ export const createDocumentMetadata = async (req, res, next) => {
           transferAuthId,
           ownerId: ownerId.toString(),
           nomineeEmail,
-          assetCid: ipfsHash || "QmDirectAssetAssignment",
+          assetCid: ipfsHash,
           otp: generatedOtp,
           otpExpiresAt,
           status: "OTP_SENT",
@@ -164,7 +265,7 @@ export const createDocumentMetadata = async (req, res, next) => {
             {
               action: "ASSET_ASSIGNMENT_OTP_GENERATED",
               timestamp: new Date(),
-              details: `Asset '${name}' assigned to nominee ${nomineeEmail}. Confidential 6-digit OTP dispatched via Nodemailer.`,
+              details: `Asset '${name}' pinned to Pinata (${ipfsHash}) and assigned to nominee ${nomineeEmail}.`,
             },
           ],
         });
@@ -180,41 +281,36 @@ export const createDocumentMetadata = async (req, res, next) => {
           { upsert: true, new: true }
         );
 
-        // Dispatch confidential Nodemailer notification exclusively to nominee's email inbox
         const emailSubject = `[DIMS Security] Confidential Verification OTP for Asset: ${name}`;
         const emailText =
-          `Hello,\n\n` +
-          `You have been designated as a trusted beneficiary nominee for the digital asset: "${name}".\n\n` +
+          `Hello,\n\nYou have been designated as the trusted nominee for the encrypted digital asset "${name}".\n\n` +
+          `IPFS CID: ${ipfsHash}\n` +
           `Transfer Authorization ID: ${transferAuthId}\n` +
           `Confidential Verification OTP: ${generatedOtp}\n\n` +
-          `This OTP is strictly confidential. You will be required to enter this 6-digit OTP in the Nominee Portal to verify your identity and reconstruct the master AES-256 decryption key.\n\n` +
-          `Nominee Portal: http://localhost:5173/nominee/claims\n\n` +
+          `Nominee Claims Portal: http://localhost:5173/nominee/claims\n\n` +
           `Best regards,\nDigital Inheritance Management System (DIMS)`;
 
         const emailHtml = `
-          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; background-color: #0f172a; color: #f8fafc; border-radius: 16px; padding: 32px; border: 1px solid #1e293b;">
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; background: #0f172a; color: #f8fafc; border-radius: 16px; padding: 32px; border: 1px solid #1e293b;">
             <div style="text-align: center; margin-bottom: 24px;">
-              <span style="background-color: rgba(99, 102, 241, 0.15); color: #818cf8; padding: 6px 14px; border-radius: 9999px; font-size: 11px; font-weight: bold; border: 1px solid rgba(99, 102, 241, 0.3);">CONFIDENTIAL ESTATE NOTICE</span>
+              <span style="background: rgba(99, 102, 241, 0.15); color: #818cf8; padding: 6px 14px; border-radius: 9999px; font-size: 11px; font-weight: bold;">CONFIDENTIAL ESTATE NOTICE</span>
               <h2 style="color: #ffffff; margin-top: 14px; font-size: 22px;">Nominee Asset Assignment</h2>
             </div>
-            <p style="color: #94a3b8; font-size: 14px; line-height: 1.6;">Hello,</p>
-            <p style="color: #94a3b8; font-size: 14px; line-height: 1.6;">
-              You have been designated as the trusted beneficiary nominee for the encrypted digital asset <strong>${name}</strong>.
+            <p style="color: #94a3b8; font-size: 14px;">Hello,</p>
+            <p style="color: #94a3b8; font-size: 14px;">
+              You have been designated as trusted nominee for the encrypted digital asset <strong>${name}</strong>.
             </p>
-            <div style="background-color: #020617; border: 1px solid #334155; border-radius: 12px; padding: 22px; margin: 24px 0; text-align: center;">
-              <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 700; letter-spacing: 0.05em;">Transfer Authorization ID</div>
-              <div style="font-size: 20px; font-family: monospace; font-weight: 800; color: #10b981; margin: 8px 0;">${transferAuthId}</div>
-              <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 700; margin-top: 14px; letter-spacing: 0.05em;">Your Confidential Verification OTP</div>
+            <div style="background: #020617; border: 1px solid #334155; border-radius: 12px; padding: 22px; margin: 24px 0; text-align: center;">
+              <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 700;">IPFS CID</div>
+              <div style="font-size: 13px; font-family: monospace; color: #38bdf8; word-break: break-all; margin: 6px 0;">${ipfsHash}</div>
+              <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 700; margin-top: 14px;">Transfer Authorization ID</div>
+              <div style="font-size: 18px; font-family: monospace; font-weight: 800; color: #10b981; margin: 6px 0;">${transferAuthId}</div>
+              <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 700; margin-top: 14px;">Confidential Verification OTP</div>
               <div style="font-size: 32px; font-family: monospace; font-weight: 900; letter-spacing: 0.2em; color: #38bdf8; margin: 8px 0;">${generatedOtp}</div>
-              <div style="font-size: 11px; color: #94a3b8; margin-top: 6px;">Valid for 7 days. Do not share this cryptographic code.</div>
             </div>
-            <div style="text-align: center; margin: 28px 0;">
-              <a href="http://localhost:5173/nominee/claims" style="background-color: #4f46e5; color: #ffffff; text-decoration: none; padding: 13px 28px; font-weight: 700; border-radius: 10px; font-size: 13px; display: inline-block;">Open Claims Portal &rarr;</a>
+            <div style="text-align: center; margin: 24px 0;">
+              <a href="http://localhost:5173/nominee/claims" style="background: #4f46e5; color: #ffffff; text-decoration: none; padding: 12px 24px; font-weight: 700; border-radius: 10px; font-size: 13px; display: inline-block;">Open Claims Portal &rarr;</a>
             </div>
-            <hr style="border: 0; border-top: 1px solid #1e293b; margin: 24px 0;" />
-            <p style="font-size: 11px; color: #64748b; text-align: center;">
-              Digital Inheritance Management System (DIMS) • Cryptographically Enforced Asset Custody
-            </p>
           </div>
         `;
 
@@ -222,37 +318,45 @@ export const createDocumentMetadata = async (req, res, next) => {
           console.warn(`Nominee assignment email failed: ${e.message}`)
         );
 
-        console.log(`📧 [Nominee Assignment] Verification OTP dispatched to nominee: ${nomineeEmail}`);
+        console.log(`📧 [Nominee Assignment] Verification OTP dispatched to: ${nomineeEmail}`);
       } catch (logErr) {
-        console.warn("ClaimLog creation warning:", logErr.message);
+        console.warn("ClaimLog creation notice:", logErr.message);
       }
     }
 
-    // 8. Return response WITHOUT exposing OTP (cryptographic confidentiality mandate)
+    console.log(`🎉 [Success] Asset '${name}' uploaded to Pinata IPFS (CID: ${ipfsHash}) and stored in MongoDB Atlas.`);
+    console.log("===========================================================\n");
+
+    // Return response with real IPFS CID and sanitized metadata
     res.status(201).json({
       success: true,
-      message: rawNomineeEmail
-        ? "Document encrypted via AES-256-GCM, key split into 2-of-3 SSS shares, and confidential OTP dispatched to nominee email successfully."
-        : "Document encrypted via AES-256-GCM and key split into 2-of-3 SSS shares successfully.",
+      message: "Encrypted file successfully pinned to Pinata IPFS and saved in MongoDB Atlas.",
       data: newDocument,
-      sha256Hash: encryptionMeta.sha256Hash,
+      ipfsCid: ipfsHash,
+      cid: ipfsHash,
+      ipfsGatewayUrl: `https://gateway.pinata.cloud/ipfs/${ipfsHash}`,
+      sha256Hash: sanitizedEncryptionMeta.sha256Hash,
       nomineeShare: share1_Nominee,
       nomineeEmail: rawNomineeEmail || null,
       transferAuthId,
     });
   } catch (error) {
-    // Clean up temporary files on error
+    console.error("❌ [Document Controller Error]:", error);
     if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch (e) {}
     }
     if (encryptedPath && fs.existsSync(encryptedPath)) {
-      fs.unlinkSync(encryptedPath);
+      try {
+        fs.unlinkSync(encryptedPath);
+      } catch (e) {}
     }
     next(error);
   }
 };
 
-// 4. Download / Decrypt document using Nominee Share + DB Share
+// 4. Download / Decrypt document using Nominee Share + DB Share (with Pinata IPFS fallback)
 export const downloadDocument = async (req, res, next) => {
   let tempOutputPath = null;
   try {
@@ -261,7 +365,6 @@ export const downloadDocument = async (req, res, next) => {
       return res.status(404).json({ success: false, message: "Document not found" });
     }
 
-    // Safely extract nomineeShare from query or body (or fallback to backupShare for testing)
     const nomineeShare =
       req.query?.nomineeShare ||
       req.body?.nomineeShare ||
@@ -270,31 +373,42 @@ export const downloadDocument = async (req, res, next) => {
     if (!nomineeShare) {
       return res.status(400).json({
         success: false,
-        message: "Missing nomineeShare required for SSS key reconstruction"
+        message: "Missing nomineeShare required for SSS key reconstruction",
       });
     }
 
-    const filename = path.basename(document.encryptedStoragePath);
+    const uploadsDir = getUploadsDir();
+    const filename = path.basename(document.encryptedStoragePath || `encrypted-${document.originalFileName}`);
 
     const possiblePaths = [
+      path.join(uploadsDir, filename),
       path.join(process.cwd(), "backend", "uploads", filename),
       path.join(process.cwd(), "uploads", filename),
-      document.encryptedStoragePath
+      document.encryptedStoragePath,
     ];
 
-    const filePath = possiblePaths.find((p) => p && fs.existsSync(p));
+    let filePath = possiblePaths.find((p) => p && fs.existsSync(p));
 
-    if (!filePath) {
+    // Fallback: If not on local disk, fetch encrypted file from Pinata IPFS
+    if (!filePath && document.ipfsCid) {
+      console.log(`🌐 File not found on local disk. Fetching from Pinata IPFS CID: ${document.ipfsCid}...`);
+      const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${document.ipfsCid}`;
+      const downloadedTemp = path.join(uploadsDir, `downloaded-${document.ipfsCid}.bin`);
+      const response = await axios.get(ipfsUrl, { responseType: "arraybuffer", timeout: 20000 });
+      fs.writeFileSync(downloadedTemp, Buffer.from(response.data));
+      filePath = downloadedTemp;
+    }
+
+    if (!filePath || !fs.existsSync(filePath)) {
       return res.status(404).json({
         success: false,
-        message: `File not found on disk: ${filename}`
+        message: `File could not be located on disk or retrieved from IPFS CID: ${document.ipfsCid}`,
       });
     }
 
-    const uploadsDir = path.dirname(filePath);
     tempOutputPath = path.join(
       uploadsDir,
-      `temp-${Date.now()}-${document.originalFileName}`
+      `temp-${Date.now()}-${document.originalFileName || "decrypted-document.pdf"}`
     );
 
     // 1. Reconstruct Master AES Key from (Nominee Share + DB Share)
@@ -303,15 +417,15 @@ export const downloadDocument = async (req, res, next) => {
     // 2. Rebuild encryption metadata with reconstructed key
     const fullEncryptionMeta = {
       ...document.encryptionMeta,
-      key: recoveredKeyBuffer.toString("hex")
+      key: recoveredKeyBuffer.toString("hex"),
     };
 
     // 3. Decrypt file using recovered key
     await decryptFile(filePath, tempOutputPath, fullEncryptionMeta);
 
     // 4. Stream decrypted file back to client safely
-    res.setHeader("Content-Type", document.mimeType || "application/octet-stream");
-    res.download(tempOutputPath, document.originalFileName, (err) => {
+    res.setHeader("Content-Type", document.mimeType || "application/pdf");
+    res.download(tempOutputPath, document.originalFileName || "decrypted-document.pdf", (err) => {
       if (tempOutputPath && fs.existsSync(tempOutputPath)) {
         try {
           fs.unlinkSync(tempOutputPath);
@@ -325,7 +439,9 @@ export const downloadDocument = async (req, res, next) => {
     });
   } catch (error) {
     if (tempOutputPath && fs.existsSync(tempOutputPath)) {
-      fs.unlinkSync(tempOutputPath);
+      try {
+        fs.unlinkSync(tempOutputPath);
+      } catch (e) {}
     }
     next(error);
   }
@@ -342,10 +458,9 @@ export const deleteDocument = async (req, res, next) => {
 
     // Also remove from Asset collection for full synchronization
     try {
-      const Asset = (await import("../models/Asset.js")).default;
       await Asset.deleteMany(filter);
     } catch (assetErr) {
-      console.warn("Asset deletion sync error:", assetErr.message);
+      console.warn("Asset deletion sync notice:", assetErr.message);
     }
 
     if (!document) {

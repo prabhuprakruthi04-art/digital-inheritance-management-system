@@ -1,9 +1,8 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-
-// Adjust relative path depth: src/pages/owner/assets -> src/components
 import AppLayout from "../../../components/layout/AppLayout";
 import { createAsset } from "../../../services/assetService";
+import { encryptFileClient } from "../../../utils/crypto";
 
 export default function AddAsset() {
   const navigate = useNavigate();
@@ -11,7 +10,7 @@ export default function AddAsset() {
   const [loading, setLoading] = useState(false);
   const [formData, setFormData] = useState({
     title: "",
-    category: "General", // Primary selector for Legal vs General document classification
+    category: "General",
     assetType: "General",
     description: "",
     sensitiveData: "",
@@ -26,7 +25,6 @@ export default function AddAsset() {
     setFormData((prev) => ({
       ...prev,
       [name]: type === "checkbox" ? checked : value,
-      // Keep category and assetType in sync
       ...(name === "category" ? { assetType: value } : {}),
     }));
   };
@@ -53,14 +51,51 @@ export default function AddAsset() {
       data.append("nomineeEmail", formData.nomineeEmail || "");
       data.append("encrypt", formData.encrypt);
 
+      let encryptedInfo = null;
+
+      // 1. Encrypt file client-side using AES-256-GCM before transmission
       if (file) {
-        data.append("file", file);
-        data.append("document", file);
+        console.log(`🔐 [AddAsset] Initiating client-side AES-256 encryption for: ${file.name}`);
+        encryptedInfo = await encryptFileClient(file);
+
+        data.append("file", encryptedInfo.encryptedFile);
+        data.append("document", encryptedInfo.encryptedFile);
+        data.append("originalFileName", file.name);
+        data.append("originalMimeType", file.type || "application/pdf");
+        data.append("originalFileSize", file.size.toString());
+        data.append("isClientEncrypted", "true");
+        data.append("encryptionMeta", JSON.stringify(encryptedInfo.encryptionMeta));
+        data.append("sha256Hash", encryptedInfo.sha256Hash);
+
+        console.log(`📦 [AddAsset] Appended encrypted Blob/File (${encryptedInfo.encryptedFile.size} bytes) to FormData.`);
+      } else if (formData.sensitiveData || formData.description) {
+        // If no file was explicitly uploaded, encapsulate sensitive notes into an encrypted document
+        const textPayload = `Asset: ${formData.title}\nCategory: ${formData.category}\n\nSensitive Information:\n${formData.sensitiveData}\n\nNotes:\n${formData.description}`;
+        const syntheticBlob = new Blob([textPayload], { type: "text/plain" });
+        const syntheticFile = new File([syntheticBlob], `${formData.title.toLowerCase().replace(/\s+/g, "_")}.txt`, { type: "text/plain" });
+
+        encryptedInfo = await encryptFileClient(syntheticFile);
+        data.append("file", encryptedInfo.encryptedFile);
+        data.append("document", encryptedInfo.encryptedFile);
+        data.append("originalFileName", syntheticFile.name);
+        data.append("originalMimeType", "text/plain");
+        data.append("originalFileSize", syntheticFile.size.toString());
+        data.append("isClientEncrypted", "true");
+        data.append("encryptionMeta", JSON.stringify(encryptedInfo.encryptionMeta));
+        data.append("sha256Hash", encryptedInfo.sha256Hash);
       }
 
-      // Local storage persistence so Assets & Documents pages sync immediately
+      // 2. Dispatch upload to backend Express endpoint
+      console.log("🚀 [AddAsset] Submitting encrypted FormData to /api/documents/upload...");
+      const response = await createAsset(data);
+      console.log("✅ [AddAsset] Upload response received from server:", response);
+
+      const savedDoc = response?.data || response;
+      const returnedCid = response?.ipfsCid || savedDoc?.ipfsCid || response?.cid;
+
+      // 3. Local storage persistence for instantaneous UI parity
       const newLocalAsset = {
-        _id: "ast-" + Date.now(),
+        _id: savedDoc?._id || "ast-" + Date.now(),
         title: formData.title,
         name: formData.title,
         fileName: file ? file.name : `${formData.title.toLowerCase().replace(/\s+/g, "_")}.pdf`,
@@ -70,17 +105,13 @@ export default function AddAsset() {
         nominee: formData.nominee,
         nomineeEmail: formData.nomineeEmail,
         description: formData.description,
-        cid: "Qm" + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15),
+        cid: returnedCid || ("Qm" + Math.random().toString(36).substring(2, 15)),
+        ipfsCid: returnedCid,
+        ipfsGatewayUrl: returnedCid ? `https://gateway.pinata.cloud/ipfs/${returnedCid}` : null,
         status: "synced",
         security: "2-of-3 SSS Shares (AES-256-GCM)",
-        createdAt: new Date().toISOString(),
+        createdAt: savedDoc?.createdAt || new Date().toISOString(),
       };
-
-      try {
-        await createAsset(data);
-      } catch (apiErr) {
-        console.warn("API offline, saving asset locally:", apiErr.message);
-      }
 
       const existingAssets = JSON.parse(localStorage.getItem("shared_assets") || "[]");
       localStorage.setItem("shared_assets", JSON.stringify([newLocalAsset, ...existingAssets]));
@@ -93,13 +124,11 @@ export default function AddAsset() {
         channel.close();
       } catch (e) {}
 
+      let successMessage = `Asset Encrypted & Stored Successfully!\n\n🌐 Pinata IPFS CID: ${returnedCid}\n🔒 Encryption: AES-256-GCM (2-of-3 SSS Keys)`;
       if (formData.nomineeEmail) {
-        alert(
-          `Asset Added Successfully!\n\nA confidential verification OTP has been securely dispatched to the designated nominee's email inbox (${formData.nomineeEmail}).`
-        );
-      } else {
-        alert("Asset Added Successfully!");
+        successMessage += `\n\n📧 A confidential verification OTP has been securely dispatched to the designated nominee (${formData.nomineeEmail}).`;
       }
+      alert(successMessage);
 
       // Navigate to Documents view if document-related, else Assets view
       if (formData.category === "Legal" || formData.category === "General" || formData.category === "Media") {
@@ -108,10 +137,11 @@ export default function AddAsset() {
         navigate("/owner/assets");
       }
     } catch (error) {
-      console.error("Failed to add asset:", error);
+      console.error("❌ [AddAsset] Failed to add asset:", error);
       alert(
         error.response?.data?.message ||
-          "Failed to add asset. Please try again."
+          error.message ||
+          "Failed to add asset. Please check network and Pinata credentials."
       );
     } finally {
       setLoading(false);
@@ -142,7 +172,6 @@ export default function AddAsset() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Updated Category Dropdown to distinguish Legal vs General */}
             <div>
               <label className="block text-sm font-semibold text-gray-700 mb-1">
                 Document Category / Asset Type
@@ -208,13 +237,18 @@ export default function AddAsset() {
 
           <div>
             <label className="block text-sm font-semibold text-gray-700 mb-1">
-              Attach Asset Document
+              Attach Asset Document (Will be Encrypted Client-Side via AES-256-GCM) *
             </label>
             <input
               type="file"
               onChange={handleFileChange}
               className="w-full border p-2 rounded-lg bg-gray-50 text-sm text-gray-600 cursor-pointer"
             />
+            {file && (
+              <p className="text-xs text-emerald-600 font-semibold mt-1.5 flex items-center gap-1">
+                🛡️ Ready to encrypt: {file.name} ({(file.size / 1024).toFixed(1)} KB)
+              </p>
+            )}
           </div>
 
           <div className="flex justify-end space-x-3 pt-4 border-t">
@@ -230,7 +264,7 @@ export default function AddAsset() {
               disabled={loading}
               className="px-6 py-2 bg-indigo-600 text-white rounded-lg font-medium hover:bg-indigo-700 disabled:bg-indigo-400 cursor-pointer"
             >
-              {loading ? "Saving Asset..." : "Add Asset"}
+              {loading ? "Encrypting & Pinning to IPFS..." : "Add Asset"}
             </button>
           </div>
         </form>

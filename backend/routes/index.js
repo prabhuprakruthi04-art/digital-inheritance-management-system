@@ -51,8 +51,8 @@ router.use("/api/notifications", notificationRoutes);
 router.get("/api/assets", async (req, res) => {
   try {
     const [assets, documents] = await Promise.all([
-      Asset.find().lean().catch(() => []),
-      DocumentMetadata.find().lean().catch(() => []),
+      Asset.find().sort({ createdAt: -1 }).lean().catch(() => []),
+      DocumentMetadata.find().sort({ createdAt: -1 }).lean().catch(() => []),
     ]);
 
     const combined = [];
@@ -94,6 +94,7 @@ router.get("/api/assets", async (req, res) => {
         fileSize: item.fileSize || 0,
         ipfsCid: cid || null,
         cid: cid || null,
+        ipfsGatewayUrl: cid ? `https://gateway.pinata.cloud/ipfs/${cid}` : null,
         status: item.status || "SYNCED",
         createdAt: item.createdAt || new Date(),
       });
@@ -102,42 +103,11 @@ router.get("/api/assets", async (req, res) => {
     assets.forEach((a) => addItem(a, false));
     documents.forEach((d) => addItem(d, true));
 
-    if (combined.length > 0) {
-      return res.status(200).json(combined);
-    }
+    return res.status(200).json(combined);
   } catch (err) {
-    console.warn("Could not query Asset/Document collection, returning fallback array:", err.message);
+    console.error("Could not query Asset/Document collection:", err.message);
+    return res.status(500).json({ success: false, message: err.message });
   }
-
-  res.status(200).json([
-    {
-      _id: "ast-1",
-      title: "Property Deed & Will",
-      category: "Legal",
-      nominee: "Rahul",
-      security: "Encrypted (AES-256-GCM)",
-      fileName: "will_and_testament.pdf",
-      ipfsCid: "QmTeGRzjJFmy1QekpkyXgUNjrpu1Mo1LsF3RdW",
-    },
-    {
-      _id: "ast-2",
-      title: "SBI Bank Account Credentials",
-      category: "Financial",
-      nominee: "Anita",
-      security: "Protected",
-      fileName: "bank_access.pdf",
-      ipfsCid: "QmW2WQi7j6c7MgJ8k9Lp3x5q8RtY2vB1n4m6K",
-    },
-    {
-      _id: "ast-3",
-      title: "Gmail Access Recovery Keys",
-      category: "General",
-      nominee: "Mithila",
-      security: "Encrypted (AES-256-GCM)",
-      fileName: "gmail_recovery.txt",
-      ipfsCid: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
-    },
-  ]);
 });
 
 // DELETE /api/assets/:id

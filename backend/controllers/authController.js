@@ -1,134 +1,305 @@
+// backend/controllers/authController.js
 import User from "../models/User.js";
+import Nominee from "../models/Nominee.js";
+import NomineeRecord from "../models/NomineeRecord.js";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 
-// Register User
+/**
+ * Register User (Owner or Nominee)
+ * Enforces field validation, email uniqueness, bcrypt password hashing,
+ * owner-nominee relationship via ObjectIds, and MongoDB Atlas persistence.
+ */
 export async function register(req, res) {
   try {
-    const { fullName, email, password, role, walletAddress } = req.body;
+    const { fullName, name, email, phone, password, role, ownerId, walletAddress } = req.body;
 
-    const existingUser = await User.findOne({ email });
+    const resolvedFullName = (fullName || name || "").trim();
+    const cleanEmail = (email || "").toLowerCase().trim();
+    const cleanPhone = (phone || "").trim();
+    const requestedRole = (role || "OWNER").toUpperCase().trim();
 
-    if (existingUser) {
+    console.log(`\n================= AUTH REGISTRATION REQUEST =================`);
+    console.log(`👤 Name: ${resolvedFullName}`);
+    console.log(`📧 Email: ${cleanEmail}`);
+    console.log(`📱 Phone: ${cleanPhone || "Not provided"}`);
+    console.log(`🏷️ Role: ${requestedRole}`);
+
+    // 1. Validate required fields
+    if (!resolvedFullName) {
+      console.warn("⚠️ [Auth] Validation failed: Full name is required.");
       return res.status(400).json({
-        message: "User already exists",
+        success: false,
+        message: "Full name is required.",
       });
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      console.warn("⚠️ [Auth] Validation failed: Valid email address is required.");
+      return res.status(400).json({
+        success: false,
+        message: "A valid email address is required.",
+      });
+    }
 
-    const user = await User.create({
-      fullName,
-      email,
-      password: hashedPassword,
-      role: role || "owner",
+    if (!password || password.length < 6) {
+      console.warn("⚠️ [Auth] Validation failed: Password must be at least 6 characters.");
+      return res.status(400).json({
+        success: false,
+        message: "Password must be at least 6 characters long.",
+      });
+    }
+
+    if (requestedRole !== "OWNER" && requestedRole !== "NOMINEE") {
+      console.warn(`⚠️ [Auth] Validation failed: Invalid role '${requestedRole}'.`);
+      return res.status(400).json({
+        success: false,
+        message: "Role must be either OWNER or NOMINEE.",
+      });
+    }
+
+    // 2. Check duplicate email in MongoDB Atlas User collection
+    const existingUser = await User.findOne({ email: cleanEmail });
+    if (existingUser) {
+      console.warn(`⚠️ [Auth] Duplicate registration attempted for email: ${cleanEmail}`);
+      return res.status(409).json({
+        success: false,
+        message: `An account is already registered with email address '${cleanEmail}'. Please sign in instead.`,
+      });
+    }
+
+    // 3. Resolve Owner relationship if registering as Nominee
+    let resolvedOwnerId = null;
+    if (requestedRole === "NOMINEE") {
+      if (ownerId && mongoose.Types.ObjectId.isValid(ownerId)) {
+        resolvedOwnerId = new mongoose.Types.ObjectId(ownerId);
+      } else {
+        // Query if an existing owner previously assigned this nominee by email
+        const assignedNominee =
+          (await Nominee.findOne({ email: cleanEmail })) ||
+          (await NomineeRecord.findOne({ email: cleanEmail }));
+
+        if (assignedNominee?.ownerId) {
+          if (mongoose.Types.ObjectId.isValid(assignedNominee.ownerId)) {
+            resolvedOwnerId = new mongoose.Types.ObjectId(assignedNominee.ownerId);
+          } else {
+            // Find owner user matching ownerId string or name
+            const matchingOwner =
+              (await User.findOne({ _id: assignedNominee.ownerId })) ||
+              (await User.findOne({ email: assignedNominee.ownerId })) ||
+              (await User.findOne({ role: "OWNER" }));
+            if (matchingOwner) {
+              resolvedOwnerId = matchingOwner._id;
+            }
+          }
+        }
+      }
+      console.log(`🔗 [Nominee Relationship] Associated Owner ID: ${resolvedOwnerId || "Unlinked / Direct Registration"}`);
+    }
+
+    // 4. Hash password with bcrypt (salt rounds = 10)
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(password, salt);
+
+    // 5. Save the user document in MongoDB Atlas
+    const newUser = new User({
+      fullName: resolvedFullName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      passwordHash,
+      password: passwordHash,
+      role: requestedRole,
+      ownerId: resolvedOwnerId,
       walletAddress: walletAddress || "",
-      isVerified: true,
-      faceAuthEnabled: false,
+      lastActiveDate: new Date(),
+      status: "ACTIVE",
     });
 
-    const token = jwt.sign(
-      { id: user._id },
-      process.env.JWT_SECRET || "fallback_secret",
-      { expiresIn: "1d" }
-    );
+    await newUser.save();
+    console.log(`✅ [Auth] Successfully saved ${requestedRole} to MongoDB Atlas! User ID: ${newUser._id}`);
 
-    res.status(201).json({
-      message: "Registration successful",
+    // Also update/sync Nominee collection so owner nominee dashboards see the registered state
+    if (requestedRole === "NOMINEE") {
+      try {
+        await Nominee.findOneAndUpdate(
+          { email: cleanEmail },
+          {
+            name: resolvedFullName,
+            email: cleanEmail,
+            phone: cleanPhone,
+            ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : "owner",
+            verificationStatus: "verified",
+          },
+          { upsert: true, new: true }
+        );
+      } catch (nomErr) {
+        console.warn("Nominee model sync note:", nomErr.message);
+      }
+    }
+
+    // 6. Generate real signed JWT
+    const token = newUser.generateAuthToken();
+
+    console.log(`🎟️ [Auth] Generated JWT for ${cleanEmail} (Role: ${requestedRole})`);
+    console.log(`=============================================================\n`);
+
+    // 7. Return registered user's ID and account information
+    return res.status(201).json({
+      success: true,
+      message: `${requestedRole === "OWNER" ? "Owner" : "Nominee"} registration successful!`,
       token,
       user: {
-        id: user._id,
-        fullName: user.fullName,
-        email: user.email,
-        role: user.role,
-        walletAddress: user.walletAddress,
-        isVerified: user.isVerified,
-        faceAuthEnabled: user.faceAuthEnabled,
+        _id: newUser._id,
+        id: newUser._id,
+        fullName: newUser.fullName,
+        name: newUser.fullName,
+        email: newUser.email,
+        phone: newUser.phone,
+        role: newUser.role,
+        ownerId: newUser.ownerId,
+        walletAddress: newUser.walletAddress,
+        createdAt: newUser.createdAt,
       },
     });
-
   } catch (error) {
-    res.status(500).json({
-      message: error.message,
+    console.error("❌ [Auth Registration Error]:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to register account in database.",
     });
   }
 }
 
-// Login User
+/**
+ * Login User (Database-based authentication)
+ * Queries user by email, compares bcrypt hash, validates role, issues JWT.
+ */
 export async function login(req, res) {
   try {
-    const { email, password } = req.body;
+    const { email, username, name, password, role } = req.body;
+    const loginIdentifier = (email || username || name || "").toLowerCase().trim();
 
-    const user = await User.findOne({ email });
+    console.log(`\n================= AUTH LOGIN REQUEST =================`);
+    console.log(`📧 Identifier: ${loginIdentifier}`);
+    console.log(`🏷️ Specified Role: ${role || "Not specified"}`);
 
-    if (!user) {
+    // 1. Validate inputs
+    if (!loginIdentifier || !password) {
+      console.warn("⚠️ [Auth] Login validation failed: Email and password required.");
       return res.status(400).json({
-        message: "User not found",
+        success: false,
+        message: "Email and password are required.",
       });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
+    // 2. Query user in MongoDB Atlas by email
+    const user = await User.findOne({
+      $or: [
+        { email: loginIdentifier },
+        { fullName: loginIdentifier },
+      ],
+    });
 
-    if (!isMatch) {
-      return res.status(400).json({
-        message: "Invalid password",
+    if (!user) {
+      console.warn(`❌ [Auth] Login failed: User not found in MongoDB Atlas for: ${loginIdentifier}`);
+      return res.status(401).json({
+        success: false,
+        message: "Invalid credentials. No account found with this email.",
       });
     }
 
-    const token = jwt.sign(
-      { id: user._id },
-      process.env.JWT_SECRET || "fallback_secret",
-      { expiresIn: "1d" }
-    );
-
-    res.json({
-      message: "Login successful",
-      token,
-      user: {
-        id: user._id,
-        fullName: user.fullName,
-        email: user.email,
-        role: user.role,
-        walletAddress: user.walletAddress,
-        isVerified: user.isVerified,
-        faceAuthEnabled: user.faceAuthEnabled,
-      },
-    });
-
-  } catch (error) {
-    res.status(500).json({
-      message: error.message,
-    });
-  }
-}
-
-// Complete / Toggle Face Verification
-export async function completeVerification(req, res) {
-  try {
-    const { userId, enableFace } = req.body;
-
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ message: "User not found" });
+    // 3. Compare candidate password against stored bcrypt hash
+    const isPasswordMatch = await user.comparePassword(password);
+    if (!isPasswordMatch) {
+      console.warn(`❌ [Auth] Login failed: Password mismatch for: ${loginIdentifier}`);
+      return res.status(401).json({
+        success: false,
+        message: "Invalid credentials. Please check your password.",
+      });
     }
 
-    user.isVerified = true;
-    user.faceAuthEnabled = enableFace !== undefined ? enableFace : true;
+    // 4. Verify account role if specified by frontend login toggle
+    if (role) {
+      const targetRole = role.toUpperCase();
+      const userRole = (user.role || "OWNER").toUpperCase();
+
+      if (targetRole !== userRole) {
+        console.warn(`⚠️ [Auth] Role mismatch for ${loginIdentifier}. Account is ${userRole}, but attempted login as ${targetRole}`);
+        return res.status(403).json({
+          success: false,
+          message: `Role mismatch: This account is registered as ${userRole}. Please switch the role toggle to ${userRole}.`,
+        });
+      }
+    }
+
+    // 5. Update last active timestamp in MongoDB Atlas
+    user.lastActiveDate = new Date();
     await user.save();
 
-    res.status(200).json({
+    // 6. Generate real signed JWT token
+    const token = user.generateAuthToken();
+
+    console.log(`✅ [Auth] Login successful for: ${user.email} (Role: ${user.role})`);
+    console.log(`======================================================\n`);
+
+    // 7. Return verified account information
+    return res.status(200).json({
       success: true,
-      message: "Verification status updated successfully",
+      message: "Login successful!",
+      token,
       user: {
+        _id: user._id,
         id: user._id,
         fullName: user.fullName,
+        name: user.fullName,
         email: user.email,
+        phone: user.phone || "",
         role: user.role,
-        isVerified: user.isVerified,
-        faceAuthEnabled: user.faceAuthEnabled,
+        ownerId: user.ownerId || null,
+        walletAddress: user.walletAddress || "",
+        status: user.status,
+        lastActiveDate: user.lastActiveDate,
+        createdAt: user.createdAt,
       },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("❌ [Auth Login Error]:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Authentication failed.",
+    });
   }
 }
+
+/**
+ * Get Current Authenticated User Profile
+ */
+export async function getMe(req, res) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, message: "Unauthorized. Missing token." });
+    }
+
+    const token = authHeader.split(" ")[1];
+    const jwt = (await import("jsonwebtoken")).default;
+    const secret = process.env.JWT_SECRET || "mysecretkey123";
+
+    const decoded = jwt.verify(token, secret);
+    const user = await User.findById(decoded.id || decoded._id).select("-password -passwordHash");
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    return res.status(200).json({ success: true, user });
+  } catch (error) {
+    return res.status(401).json({ success: false, message: "Invalid or expired token." });
+  }
+}
+
+export default {
+  register,
+  login,
+  getMe,
+};

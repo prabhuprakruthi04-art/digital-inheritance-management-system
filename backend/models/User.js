@@ -7,24 +7,42 @@ const userSchema = new mongoose.Schema(
   {
     fullName: {
       type: String,
-      required: true,
+      required: [true, "Full name is required"],
       trim: true,
     },
     email: {
       type: String,
-      required: true,
+      required: [true, "Email address is required"],
       unique: true,
       lowercase: true,
       trim: true,
+      index: true,
+    },
+    phone: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    passwordHash: {
+      type: String,
+      required: false,
     },
     password: {
       type: String,
-      required: true,
+      required: false,
     },
     role: {
       type: String,
-      enum: ["owner", "nominee", "admin"],
-      default: "owner",
+      enum: ["OWNER", "NOMINEE", "owner", "nominee", "ADMIN", "admin"],
+      default: "OWNER",
+      set: (val) => (val ? val.toUpperCase() : "OWNER"),
+    },
+    // Relationship: Links a nominee to the assigned asset owner via MongoDB ObjectId
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
     },
     status: {
       type: String,
@@ -57,7 +75,7 @@ const userSchema = new mongoose.Schema(
         "INHERITED",
         "active",
         "triggered",
-        "expired"
+        "expired",
       ],
       default: "ACTIVE",
     },
@@ -65,7 +83,6 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
-    // Track warning notifications count (0 to 3)
     inactivityWarningCount: {
       type: Number,
       default: 0,
@@ -104,25 +121,43 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Pre-save hook using async function without 'next' parameter to prevent Kareem errors
+// Pre-save hook: Hash passwords with bcrypt (10 rounds) before persisting
 userSchema.pre("save", async function () {
-  if (!this.isModified("password")) return;
-  const salt = await bcrypt.genSalt(10);
-  this.password = await bcrypt.hash(this.password, salt);
+  // If plain password field was updated
+  if (this.password && (this.isModified("password") || !this.passwordHash)) {
+    // Prevent double hashing if password already looks like a bcrypt hash
+    if (!this.password.startsWith("$2a$") && !this.password.startsWith("$2b$")) {
+      const salt = await bcrypt.genSalt(10);
+      const hash = await bcrypt.hash(this.password, salt);
+      this.password = hash;
+      this.passwordHash = hash;
+    } else {
+      this.passwordHash = this.password;
+    }
+  } else if (this.passwordHash && !this.password) {
+    this.password = this.passwordHash;
+  }
 });
 
+// Instance method: Verify candidate password against stored bcrypt hash
 userSchema.methods.comparePassword = async function (candidatePassword) {
-  return bcrypt.compare(candidatePassword, this.password);
+  const hash = this.passwordHash || this.password;
+  if (!hash || !candidatePassword) return false;
+  return bcrypt.compare(candidatePassword, hash);
 };
 
+// Instance method: Generate real signed JWT token for authentication
 userSchema.methods.generateAuthToken = function () {
-  const secret = process.env.JWT_SECRET || "default_jwt_secret_dims";
+  const secret = process.env.JWT_SECRET || "mysecretkey123";
+  const normalizedRole = this.role ? this.role.toUpperCase() : "OWNER";
   return jwt.sign(
     {
       id: this._id,
+      _id: this._id,
       email: this.email,
-      role: this.role,
+      role: normalizedRole,
       fullName: this.fullName,
+      ownerId: this.ownerId || null,
     },
     secret,
     { expiresIn: "7d" }

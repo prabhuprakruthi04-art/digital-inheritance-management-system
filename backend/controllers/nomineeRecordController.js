@@ -30,6 +30,15 @@ export const listNominees = asyncHandler(async (req, res) => {
   } catch (err) {
     // MongoDB offline or disconnected
   }
+  let userNominees = [];
+  try {
+    const userFilter = { role: "NOMINEE" };
+    if (ownerId && ownerId !== "undefined") userFilter.ownerId = ownerId;
+    if (email && email !== "undefined") userFilter.email = email.toLowerCase();
+    userNominees = await User.find(userFilter).sort({ createdAt: -1 }).lean();
+  } catch (err) {
+    // MongoDB offline or disconnected
+  }
 
   const combined = [];
   const seenEmails = new Set();
@@ -61,6 +70,7 @@ export const listNominees = asyncHandler(async (req, res) => {
 
   records.forEach(addNom);
   nominees.forEach(addNom);
+  userNominees.forEach(addNom);
 
   // If no records found in database, provide standard default nominees
   if (combined.length === 0) {
@@ -159,6 +169,26 @@ export const createNominee = asyncHandler(async (req, res) => {
     );
   } catch (err) {
     console.warn("Nominee model sync notice:", err.message);
+  }
+
+  try {
+    // Ensure nominee exists or is linked in User collection
+    const existingUser = await User.findOne({ email: payload.email });
+    if (!existingUser) {
+      await User.create({
+        fullName: payload.name || payload.fullName || "Nominee",
+        email: payload.email,
+        phone: payload.phone || "",
+        role: "NOMINEE",
+        ownerId: payload.ownerId,
+        passwordHash: "$2a$10$Defau1tPasswordHashForNomineeInvitedByOwner000000000000",
+      });
+    } else if (existingUser.role === "NOMINEE" && (!existingUser.ownerId || existingUser.ownerId.toString() !== payload.ownerId.toString())) {
+      existingUser.ownerId = payload.ownerId;
+      await existingUser.save();
+    }
+  } catch (userErr) {
+    console.warn("User sync notice for nominee:", userErr.message);
   }
 
   res.status(201).json({
