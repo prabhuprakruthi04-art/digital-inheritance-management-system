@@ -8,8 +8,44 @@ export default function Claims() {
   const [otp, setOtp] = useState('');
   const [identityId, setIdentityId] = useState('');
   const [ipfsUrl, setIpfsUrl] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const [cryptoProof, setCryptoProof] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const handleDownloadDecrypted = async () => {
+    if (!assetId) return;
+    setDownloading(true);
+    try {
+      const res = await API.get(`/claims/download/${assetId}`, {
+        responseType: "blob",
+      });
+      if (res.data instanceof Blob && res.data.type && res.data.type.includes("json")) {
+        const text = await res.data.text();
+        const errObj = JSON.parse(text);
+        throw new Error(errObj.message || "Decryption failed.");
+      }
+      let filename = "decrypted_asset.bin";
+      const disposition = res.headers ? (res.headers["content-disposition"] || res.headers["Content-Disposition"]) : null;
+      if (disposition && disposition.includes("filename=")) {
+        const match = disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n"']*)['"]?/i);
+        if (match && match[1]) filename = decodeURIComponent(match[1]);
+      }
+      const blob = new Blob([res.data], { type: (res.headers && res.headers["content-type"]) || "application/octet-stream" });
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", filename);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (e) {
+      alert(`Download Failed: ${e.message}`);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   // Step 1: Request OTP
   const handleRequestOtp = async (e) => {
@@ -53,6 +89,9 @@ export default function Claims() {
       const url = res.data?.ipfsUrl || (hash ? `https://gateway.pinata.cloud/ipfs/${hash}` : '#');
       
       setIpfsUrl(url);
+      if (res.data?.cryptographicProof) {
+        setCryptoProof(res.data.cryptographicProof);
+      }
       setStep(4);
     } catch (err) {
       setError(err.response?.data?.message || 'Identity verification failed');
@@ -146,14 +185,26 @@ export default function Claims() {
               <h3 className="text-lg font-bold mb-2">Verification Successful!</h3>
               <p className="text-sm">Your identity has been verified by the smart contract. Access your inherited asset below:</p>
             </div>
-            <a
-              href={ipfsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-block bg-indigo-600 text-white px-6 py-3 rounded-lg font-medium hover:bg-indigo-700 transition"
-            >
-              View Document on IPFS
-            </a>
+            <div className="flex flex-col sm:flex-row justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={handleDownloadDecrypted}
+                disabled={downloading}
+                className="bg-emerald-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-emerald-700 transition flex items-center justify-center gap-2 cursor-pointer shadow disabled:opacity-50"
+              >
+                {downloading ? "Decrypting..." : "Download Decrypted Document"}
+              </button>
+              {ipfsUrl && ipfsUrl !== "#" && (
+                <a
+                  href={ipfsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block border border-gray-300 text-gray-700 px-4 py-3 rounded-lg font-medium hover:bg-gray-50 transition"
+                >
+                  Raw Ciphertext (IPFS) ↗
+                </a>
+              )}
+            </div>
           </div>
         )}
       </div>

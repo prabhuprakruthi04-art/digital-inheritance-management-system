@@ -1,13 +1,15 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import AppLayout from "../../../components/layout/AppLayout";
 import { createAsset } from "../../../services/assetService";
 import { encryptFileClient } from "../../../utils/crypto";
+import API from "../../../services/api";
 
 export default function AddAsset() {
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(false);
+  const [nomineesList, setNomineesList] = useState([]);
   const [formData, setFormData] = useState({
     title: "",
     category: "General",
@@ -20,6 +22,19 @@ export default function AddAsset() {
   });
   const [file, setFile] = useState(null);
 
+  useEffect(() => {
+    API.get("/nominees")
+      .then((res) => {
+        const list = res.data?.data || res.data || [];
+        if (Array.isArray(list)) {
+          setNomineesList(list);
+        }
+      })
+      .catch((err) => {
+        console.warn("Could not load nominees for assignment selector:", err.message);
+      });
+  }, []);
+
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
     setFormData((prev) => ({
@@ -27,6 +42,21 @@ export default function AddAsset() {
       [name]: type === "checkbox" ? checked : value,
       ...(name === "category" ? { assetType: value } : {}),
     }));
+  };
+
+  const handleSelectNominee = (e) => {
+    const selectedEmail = e.target.value;
+    if (!selectedEmail) {
+      return;
+    }
+    const found = nomineesList.find((n) => (n.email || "").toLowerCase() === selectedEmail.toLowerCase());
+    if (found) {
+      setFormData((prev) => ({
+        ...prev,
+        nomineeEmail: found.email || "",
+        nominee: found.name || found.fullName || "",
+      }));
+    }
   };
 
   const handleFileChange = (e) => {
@@ -189,6 +219,26 @@ export default function AddAsset() {
               </select>
             </div>
 
+            {/* Quick Nominee Selector from Registered Nominees */}
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">
+                Assign Registered Nominee
+              </label>
+              <select
+                onChange={handleSelectNominee}
+                className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white cursor-pointer text-sm"
+              >
+                <option value="">-- Choose from your nominees (or type below) --</option>
+                {nomineesList.map((nom, idx) => (
+                  <option key={nom._id || nom.id || idx} value={nom.email}>
+                    {nom.name || nom.fullName || "Nominee"} ({nom.email})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-semibold text-gray-700 mb-1">
                 Nominee Name / Beneficiary
@@ -202,24 +252,25 @@ export default function AddAsset() {
                 className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
             </div>
-          </div>
 
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-1">
-              Nominee Email Address (Confidential OTP Delivery) *
-            </label>
-            <input
-              type="email"
-              name="nomineeEmail"
-              value={formData.nomineeEmail}
-              onChange={handleChange}
-              placeholder="e.g. nominee@gmail.com"
-              className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-            />
-            <p className="text-xs text-indigo-600 font-medium mt-1">
-              🔒 A confidential 6-digit verification OTP will be dispatched exclusively to this email inbox upon saving.
-            </p>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">
+                Nominee Email Address (Confidential OTP Delivery) *
+              </label>
+              <input
+                type="email"
+                name="nomineeEmail"
+                value={formData.nomineeEmail}
+                onChange={handleChange}
+                placeholder="e.g. nominee@gmail.com"
+                required
+                className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+              />
+            </div>
           </div>
+          <p className="text-xs text-indigo-600 font-medium">
+            🔒 This asset will automatically appear on the assigned nominee's dashboard upon saving.
+          </p>
 
           <div>
             <label className="block text-sm font-semibold text-gray-700 mb-1">
@@ -230,7 +281,7 @@ export default function AddAsset() {
               rows="3"
               value={formData.description}
               onChange={handleChange}
-              placeholder="Additional information or instructions..."
+              placeholder="Additional information or instructions for the nominee..."
               className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
             ></textarea>
           </div>

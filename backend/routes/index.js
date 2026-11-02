@@ -3,6 +3,7 @@ import healthRoutes from "./health.js";
 import documentRoutes from "./documents.js";
 import inheritanceRoutes from "./inheritance.js";
 import nomineeRoutes from "./nominees.js";
+import nomineeSpecificRoutes from "./nomineeRoutes.js";
 import keyRoutes from "./keys.js";
 import blockchainRoutes from "./blockchain.js";
 import authRoutes from "./auth.js";
@@ -33,10 +34,11 @@ router.use("/api/inheritance", inheritanceRoutes);
 router.use("/api/keys", keyRoutes);
 router.use("/api/blockchain", blockchainRoutes);
 
-// Nominees & Claims (Dual-mounted for /api/claims and legacy /api/nominee/claims)
+// Nominees & Nominee-specific API
+router.use("/api/nominee", nomineeSpecificRoutes);
+router.use("/api/nominees", nomineeRoutes);
 router.use("/api/claims", claimsRoutes);
 router.use("/api/nominee/claims", claimsRoutes);
-router.use("/api/nominees", nomineeRoutes);
 router.use("/api/nominee-claims", nomineeClaimRoutes);
 
 // Biometrics (Dual-mounted for /api/biometrics and /api/face)
@@ -87,6 +89,7 @@ router.get("/api/assets", async (req, res) => {
         assetType: category,
         nominee: item.nominee || item.nomineeEmail || "Assigned Nominee",
         nomineeEmail: item.nomineeEmail || null,
+        description: item.description || "",
         security: item.security || "2-of-3 SSS Shares (AES-256-GCM)",
         fileName: item.fileName || item.originalFileName || item.name || "asset.bin",
         originalFileName: item.originalFileName || item.fileName || item.name || "asset.bin",

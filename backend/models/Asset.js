@@ -7,9 +7,29 @@ const assetSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    ownerEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+    },
     nomineeId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Nominee",
+    },
+    nomineeEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      index: true,
+    },
+    nominee: {
+      type: String,
+      trim: true,
+    },
+    description: {
+      type: String,
+      trim: true,
+      default: "",
     },
     title: {
       type: String,

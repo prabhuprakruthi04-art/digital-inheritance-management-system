@@ -24,10 +24,20 @@ export async function processOwnerInactivityWarning(user) {
   // CASE 1: Sending Warning 1 or 2 (Under 3 warnings)
   if (currentWarnings < 2) {
     const nextWarning = currentWarnings + 1;
-    user.inactivityWarningCount = nextWarning;
-    user.lastWarningSentAt = now;
-    user.lastTierNotified = nextWarning;
-    await user.save();
+   await User.updateOne(
+  { _id: user._id },
+  {
+    $set: {
+      inactivityWarningCount: nextWarning,
+      lastWarningSentAt: now,
+      lastTierNotified: nextWarning
+    }
+  }
+);
+
+user.inactivityWarningCount = nextWarning;
+user.lastWarningSentAt = now;
+user.lastTierNotified = nextWarning;
 
     const warningTitles = {
       1: "WARNING (Notification 1/3): Inactivity Detected",
@@ -61,17 +71,26 @@ export async function processOwnerInactivityWarning(user) {
   }
 
   // CASE 2: Sending Warning 3 (Exactly 3 warnings reached -> Trigger INACTIVE, SSS Key Reconstruction, & Selective Handoff)
-  const finalWarningCount = 3;
-  user.inactivityWarningCount = finalWarningCount;
-  user.lastWarningSentAt = now;
-  user.lastTierNotified = 3;
-  user.status = "INACTIVE";
-  user.inheritanceStatus = "EXPIRED";
+ // CASE 2: Final warning and inheritance transition
+const finalWarningCount = 3;
 
-  // Generate unique Transfer Authorization ID
-  const transferAuthId = user.transferAuthId || `DIMS-AUTH-${Math.floor(100000 + Math.random() * 900000)}`;
-  user.transferAuthId = transferAuthId;
-  await user.save();
+const transferAuthId = user.transferAuthId ||
+  `DIMS-AUTH-${crypto.randomInt(100000, 1000000)}`;
+
+await User.updateOne(
+  { _id: user._id },
+  {
+    $set: {
+      inactivityWarningCount: finalWarningCount,
+      lastWarningSentAt: now,
+      lastTierNotified: 3,
+      status: "INACTIVE",
+      inheritanceStatus: "EXPIRED",
+      transferAuthId
+    }
+  }
+);
+
 
   console.log(`\n================================================================`);
   console.log(`🚨 [INACTIVITY THRESHOLD REACHED: 3/3 WARNINGS SENT]`);

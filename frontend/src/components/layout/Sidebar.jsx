@@ -9,14 +9,18 @@ import {
   Settings,
   ShieldCheck,
   KeyRound,
-  Info,
+  Bell,
+  UserCheck,
   LogOut,
-  ChevronRight
+  ChevronRight,
+  Lock
 } from "lucide-react";
+import { useAuth } from "../../context/AuthContext";
 
 export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { logout } = useAuth();
 
   // Route evaluation
   const isNomineeRoute = location.pathname.startsWith("/nominee");
@@ -31,18 +35,25 @@ export default function Sidebar() {
     { label: "Settings", path: "/owner/settings", icon: Settings },
   ];
 
-  // Nominee specific navigation links (Owner-only links strictly hidden)
+  // Nominee specific navigation links
   const nomineeNavItems = [
-    { label: "Command Center", path: "/nominee", icon: LayoutDashboard },
-    { label: "Claims Portal", path: "/nominee/claims", icon: KeyRound },
+    { label: "Dashboard Overview", path: "/nominee", icon: LayoutDashboard },
     { label: "Assigned Assets", path: "/nominee/assets", icon: FolderKanban },
-    { label: "About DIMS", path: "/nominee/about", icon: Info },
+    { label: "Inheritance Status", path: "/nominee/inheritance", icon: Activity },
+    { label: "Notifications", path: "/nominee/notifications", icon: Bell },
+    { label: "Nominee Profile", path: "/nominee/profile", icon: UserCheck },
+    { label: "Claims Portal", path: "/nominee/claims", icon: KeyRound },
   ];
 
   const currentNavItems = isNomineeRoute ? nomineeNavItems : ownerNavItems;
 
   const handleLogout = () => {
-    localStorage.clear();
+    try {
+      if (logout) logout();
+    } catch {}
+    localStorage.removeItem("token");
+    localStorage.removeItem("user");
+    sessionStorage.clear();
     navigate("/login");
   };
 
@@ -75,7 +86,7 @@ export default function Sidebar() {
                 isNomineeRoute ? "text-emerald-400" : "text-indigo-200"
               }`}
             >
-              {isNomineeRoute ? "Nominee Vault" : "Owner Portal"}
+              {isNomineeRoute ? "Nominee Portal" : "Owner Portal"}
             </p>
           </div>
         </div>
@@ -133,8 +144,8 @@ export default function Sidebar() {
         {isNomineeRoute ? (
           <div className="p-3 bg-slate-900/90 rounded-xl border border-slate-800 text-[11px] text-slate-400 space-y-1">
             <div className="flex items-center justify-between font-mono text-[10px] text-emerald-400 font-bold">
-              <span>SECURITY PROTOCOL</span>
-              <span>ACTIVE</span>
+              <span>ZERO-KNOWLEDGE</span>
+              <span>AES-256</span>
             </div>
             <p className="text-[10px] leading-relaxed text-slate-400">
               Shamir SSS (2-of-3) & IPFS custody active.

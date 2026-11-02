@@ -28,7 +28,7 @@ import FaceVerification from "../pages/FaceVerification";
 import Documents from "../pages/Documents";
 import Blockchain from "../pages/Blockchain";
 
-import NomineeClaims from "../pages/Claims";
+import NomineeClaims from "../pages/nominee/Claims";
 import Claims from "../pages/Claims";
 import ClaimDetails from "../pages/ClaimDetails";
 
@@ -149,7 +149,39 @@ export default function AppRoutes() {
         path="/nominee"
         element={
           <ProtectedRoute role="nominee">
-            <NomineeDashboard />
+            <NomineeDashboard initialTab="overview" />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/nominee/assets"
+        element={
+          <ProtectedRoute role="nominee">
+            <NomineeDashboard initialTab="assets" />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/nominee/inheritance"
+        element={
+          <ProtectedRoute role="nominee">
+            <NomineeDashboard initialTab="inheritance" />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/nominee/notifications"
+        element={
+          <ProtectedRoute role="nominee">
+            <NomineeDashboard initialTab="notifications" />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/nominee/profile"
+        element={
+          <ProtectedRoute role="nominee">
+            <NomineeDashboard initialTab="profile" />
           </ProtectedRoute>
         }
       />
@@ -165,7 +197,7 @@ export default function AppRoutes() {
         path="/nominee/vault"
         element={
           <ProtectedRoute role="nominee">
-            <NomineeClaims />
+            <NomineeDashboard initialTab="assets" />
           </ProtectedRoute>
         }
       />

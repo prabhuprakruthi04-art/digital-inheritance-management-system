@@ -15,7 +15,7 @@ import {
   ResponsiveContainer
 } from "recharts";
 import AppLayout from "../../../components/layout/AppLayout";
-import OwnerNotificationBanner from "../../../components/notifications/OwnerNotificationBanner";
+//import OwnerNotificationBanner from "../../../components/notifications/OwnerNotificationBanner";
 import API from "../../../services/api";
 import {
   FolderLock,
@@ -479,8 +479,6 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Live Notification Banner */}
-        <OwnerNotificationBanner />
 
         {/* Metric Cards with Smooth Stagger Animation */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">

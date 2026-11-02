@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import AppLayout from "../../components/layout/AppLayout";
 import API from "../../services/api";
+import { decryptFileClient } from "../../utils/crypto";
 import {
   KeyRound,
   ShieldCheck,
@@ -28,6 +29,195 @@ export default function NomineeClaims() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [reconstructedData, setReconstructedData] = useState(null);
+  const [downloading, setDownloading] = useState(false);
+
+  // Client-side helper to verify if a binary slice is already valid plaintext
+  const verifyIfPlaintext = async (blob, mimeType) => {
+    try {
+      const slice = blob.slice(0, 16);
+      const buffer = await slice.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+
+      // PDF check: starts with %PDF
+      if (bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+        return true;
+      }
+      // JPEG check: starts with FF D8 FF
+      if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+        return true;
+      }
+      // PNG check: starts with 89 50 4E 47
+      if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+        return true;
+      }
+      // ZIP / DOCX check: starts with PK (50 4B 03 04)
+      if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+        return true;
+      }
+      // Plain text check
+      const textHeader = new TextDecoder().decode(bytes);
+      if (textHeader.startsWith("===") || textHeader.startsWith("Asset:") || textHeader.startsWith("{")) {
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  // 1. CLIENT-SIDE DECRYPTION PIPELINE (Web Cryptography API)
+  const handleDownloadDecrypted = async () => {
+    const targetId =
+      reconstructedData?.asset?._id ||
+      reconstructedData?.asset?.id ||
+      selectedAssetId ||
+      reconstructedData?.asset?.ipfsCid ||
+      selectedAssetCid;
+
+    if (!targetId) {
+      alert("No asset selected for download.");
+      return;
+    }
+
+    setDownloading(true);
+    try {
+      console.log("\n================= NOMINEE CLAIMS CLIENT-SIDE DECRYPTION =================");
+      console.log("Target Asset ID:", targetId);
+
+      // A. Extract cryptographic parameters reconstructed during Phase 2
+      const keyHex =
+        reconstructedData?.cryptographicProof?.reconstructedMasterKey;
+      const ivHex =
+        reconstructedData?.cryptographicProof?.iv;
+      const authTagHex =
+        reconstructedData?.cryptographicProof?.authTag;
+      const mimeType =
+        reconstructedData?.asset?.mimeType || "application/octet-stream";
+      let filename =
+        reconstructedData?.asset?.originalFileName ||
+        reconstructedData?.asset?.title ||
+        "decrypted_inheritance_document.bin";
+      const ipfsCid =
+        reconstructedData?.asset?.ipfsCid || selectedAssetCid;
+
+      if (!keyHex || keyHex.length !== 64) {
+        throw new Error(
+          "Master AES-256 decryption key is missing or invalid. Please complete OTP verification first."
+        );
+      }
+
+      console.log("Master Decryption Key:", keyHex.substring(0, 16) + "... (64 hex characters)");
+      console.log("Initialization Vector (IV):", ivHex);
+      console.log("GCM Authentication Tag:", authTagHex);
+      console.log("Target MIME Type:", mimeType);
+      console.log("Target Filename:", filename);
+
+      // B. Fetch the encrypted ciphertext payload
+      let cipherBlob = null;
+
+      // 1. First attempt: fetch raw ciphertext from backend claims download endpoint
+      try {
+        const rawRes = await API.get(`/claims/download/${targetId}?authId=${encodeURIComponent(authId)}&raw=true`, {
+          responseType: "blob",
+        });
+
+        if (rawRes.data instanceof Blob && rawRes.data.type && rawRes.data.type.includes("json")) {
+          const text = await rawRes.data.text();
+          const errObj = JSON.parse(text);
+          throw new Error(errObj.message || "Server returned error for raw download.");
+        }
+
+        cipherBlob = rawRes.data;
+        console.log(`📥 Retrieved raw ciphertext from backend (${cipherBlob.size} bytes).`);
+      } catch (rawFetchErr) {
+        console.warn("Backend raw fetch notice, trying Pinata IPFS gateway fallback:", rawFetchErr.message);
+
+        // 2. Second attempt: fetch directly from Pinata IPFS gateway
+        if (ipfsCid) {
+          try {
+            const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${ipfsCid}`;
+            const ipfsRes = await fetch(ipfsUrl);
+            if (!ipfsRes.ok) {
+              throw new Error(`Pinata IPFS gateway returned HTTP ${ipfsRes.status}`);
+            }
+            cipherBlob = await ipfsRes.blob();
+            console.log(`📥 Retrieved raw ciphertext from Pinata IPFS (${cipherBlob.size} bytes).`);
+          } catch (ipfsErr) {
+            console.warn("Pinata fetch notice, falling back to standard download endpoint:", ipfsErr.message);
+          }
+        }
+
+        // 3. Third attempt: fetch from standard claims download endpoint
+        if (!cipherBlob) {
+          const stdRes = await API.get(`/claims/download/${targetId}?authId=${encodeURIComponent(authId)}`, {
+            responseType: "blob",
+          });
+          if (stdRes.data instanceof Blob && stdRes.data.type && stdRes.data.type.includes("json")) {
+            const text = await stdRes.data.text();
+            const errObj = JSON.parse(text);
+            throw new Error(errObj.message || "Failed to download asset.");
+          }
+          cipherBlob = stdRes.data;
+
+          const disposition = stdRes.headers ? (stdRes.headers["content-disposition"] || stdRes.headers["Content-Disposition"]) : null;
+          if (disposition && disposition.includes("filename=")) {
+            const match = disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n"']*)['"]?/i);
+            if (match && match[1]) filename = decodeURIComponent(match[1]);
+          }
+        }
+      }
+
+      if (!cipherBlob || cipherBlob.size === 0) {
+        throw new Error("Unable to retrieve encrypted file payload from IPFS or server storage.");
+      }
+
+      // C. Pass downloaded blob through client-side Web Crypto decryption
+      let finalDecryptedBlob = null;
+      try {
+        console.log("🔐 Executing decryptFileClient using Web Crypto API on this device...");
+        const result = await decryptFileClient(
+          cipherBlob,
+          keyHex,
+          ivHex,
+          authTagHex,
+          mimeType
+        );
+        finalDecryptedBlob = result.decryptedBlob;
+        console.log("✅ Client-side AES-256-GCM decryption succeeded! Blob created:", finalDecryptedBlob.size, "bytes, MIME:", finalDecryptedBlob.type);
+      } catch (clientDecErr) {
+        console.warn("Client-side decryption notice:", clientDecErr.message);
+
+        // Check if server already returned a verified plaintext file
+        const isPlain = await verifyIfPlaintext(cipherBlob, mimeType);
+        if (isPlain) {
+          console.log("ℹ️ Server delivered pre-decrypted plaintext file.");
+          finalDecryptedBlob = new Blob([cipherBlob], { type: mimeType });
+        } else {
+          // Gracefully handle error - NEVER default to downloading raw ciphertext!
+          throw new Error(
+            `Client-side decryption failed on this device: ${clientDecErr.message}. Ciphertext was not downloaded to prevent saving encrypted data.`
+          );
+        }
+      }
+
+      // D. MIME TYPE & BLOB HANDLING - Create object URL and download
+      const downloadUrl = window.URL.createObjectURL(finalDecryptedBlob);
+      const downloadLink = document.createElement("a");
+      downloadLink.href = downloadUrl;
+      downloadLink.setAttribute("download", filename);
+      document.body.appendChild(downloadLink);
+      downloadLink.click();
+      downloadLink.remove();
+      window.URL.revokeObjectURL(downloadUrl);
+
+      console.log(`🎉 Successfully downloaded decrypted file: ${filename} (${finalDecryptedBlob.size} bytes)`);
+      console.log("=========================================================================\n");
+    } catch (err) {
+      console.error("Nominee download and decryption error:", err);
+      const msg = err.message || "Failed to download and decrypt asset.";
+      alert(`Decryption Notice: ${msg}`);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   // Default fallback assets for instant demo validation
   const defaultAssets = [
@@ -116,9 +306,8 @@ export default function NomineeClaims() {
         setErrorMsg(res.data?.message || "Failed to validate Transfer Authorization ID.");
       }
     } catch (err) {
-      console.warn("API request fallback for demo:", err.message);
-      // Fallback for seamless demo flow
-      setStep(2);
+      console.error("API request error:", err);
+      setErrorMsg(err.response?.data?.message || err.message || "Failed to validate Transfer Authorization ID.");
     } finally {
       setLoading(false);
     }
@@ -143,36 +332,15 @@ export default function NomineeClaims() {
         assetId: selectedAssetId,
       });
 
-      if (res.data?.success) {
+      if (res.data?.success && res.data?.data) {
         setReconstructedData(res.data.data);
         setStep(3);
       } else {
         setErrorMsg(res.data?.message || "Verification failed. Check your OTP.");
       }
     } catch (err) {
-      console.warn("API verify fallback for demo:", err.message);
-      // Construct rich demo reconstruction payload if backend is offline
-      setReconstructedData({
-        transferAuthId: authId.trim(),
-        status: "CLAIMED",
-        asset: {
-          title: "Crypto Recovery Keys & Legal Deeds",
-          ipfsCid: selectedAssetCid,
-          sha256Hash: "0x8a3f4e2b1c7d6e5a9f0b3c2d1e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
-          mimeType: "application/pdf",
-          fileSize: 12288,
-          gatewayUrl: `https://gateway.pinata.cloud/ipfs/${selectedAssetCid}`,
-        },
-        cryptographicProof: {
-          encryptionStandard: "AES-256-GCM (Authenticated)",
-          iv: "a1b2c3d4e5f6789012345678",
-          authTag: "f1e2d3c4b5a607182930415263748596",
-          reconstructedMasterKey: "4f8b92c107e3a51892d19f8473c21a48b92c107e3a51892d19f8473c21a48b92",
-          blockchainTxHash: "0x9c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d",
-        },
-        downloadUrl: `/api/claims/download/demo?authId=${authId.trim()}`,
-      });
-      setStep(3);
+      console.error("API verify error:", err);
+      setErrorMsg(err.response?.data?.message || err.message || "OTP verification failed. Check your security code.");
     } finally {
       setLoading(false);
     }
@@ -437,14 +605,24 @@ export default function NomineeClaims() {
 
               {/* Action Buttons */}
               <div className="flex flex-col sm:flex-row justify-center gap-4 pt-2">
-                <a
-                  href={`https://gateway.pinata.cloud/ipfs/${reconstructedData?.asset?.ipfsCid || selectedAssetCid}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="py-4 px-6 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition shadow-lg shadow-emerald-950/60 flex items-center justify-center gap-2 cursor-pointer text-xs uppercase tracking-wider"
+                <button
+                  type="button"
+                  onClick={handleDownloadDecrypted}
+                  disabled={downloading}
+                  className="py-4 px-8 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-2xl transition shadow-xl shadow-emerald-950/60 flex items-center justify-center gap-2.5 cursor-pointer text-xs uppercase tracking-wider disabled:opacity-50"
                 >
-                  <FileDown className="w-4 h-4" /> Download via Pinata Gateway <ExternalLink className="w-4 h-4" />
-                </a>
+                  {downloading ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Decrypting & Downloading (AES-256)...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileDown className="w-4 h-4" />
+                      <span>Decrypt & Download Asset (Client-Side AES-256)</span>
+                    </>
+                  )}
+                </button>
 
                 <button
                   type="button"

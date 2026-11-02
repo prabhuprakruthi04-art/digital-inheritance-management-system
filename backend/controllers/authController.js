@@ -286,10 +286,50 @@ export async function getMe(req, res) {
     const secret = process.env.JWT_SECRET || "mysecretkey123";
 
     const decoded = jwt.verify(token, secret);
-    const user = await User.findById(decoded.id || decoded._id).select("-password -passwordHash");
+    let user = await User.findById(decoded.id || decoded._id)
+      .select("-password -passwordHash")
+      .populate("ownerId", "fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+
+    if (!user && decoded.email) {
+      user = await User.findOne({ email: decoded.email.toLowerCase() })
+        .select("-password -passwordHash")
+        .populate("ownerId", "fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+    }
 
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    // If nominee is unlinked, attempt automatic resolution from Nominee model or Asset model
+    if (user.role === "NOMINEE" && !user.ownerId) {
+      try {
+        const nomDoc = await Nominee.findOne({ email: user.email.toLowerCase() });
+        let ownerUser = null;
+        if (nomDoc?.ownerId) {
+          if (mongoose.Types.ObjectId.isValid(nomDoc.ownerId)) {
+            ownerUser = await User.findById(nomDoc.ownerId).select("fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+          } else {
+            ownerUser = await User.findOne({ email: nomDoc.ownerId }).select("fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+          }
+        }
+        if (!ownerUser) {
+          // Check assets assigned to this nominee email
+          const assignedAsset = (await import("../models/Asset.js")).default;
+          const foundAsset = await assignedAsset.findOne({ nomineeEmail: user.email.toLowerCase() });
+          if (foundAsset?.ownerId) {
+            if (mongoose.Types.ObjectId.isValid(foundAsset.ownerId)) {
+              ownerUser = await User.findById(foundAsset.ownerId).select("fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+            }
+          }
+        }
+
+        if (ownerUser) {
+          await User.findByIdAndUpdate(user._id, { ownerId: ownerUser._id });
+          user.ownerId = ownerUser;
+        }
+      } catch (linkErr) {
+        console.warn("Owner auto-link notice in getMe:", linkErr.message);
+      }
     }
 
     return res.status(200).json({ success: true, user });
@@ -298,8 +338,62 @@ export async function getMe(req, res) {
   }
 }
 
+/**
+ * Update Authenticated User Profile
+ */
+export async function updateProfile(req, res) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, message: "Unauthorized. Missing token." });
+    }
+
+    const token = authHeader.split(" ")[1];
+    const jwt = (await import("jsonwebtoken")).default;
+    const secret = process.env.JWT_SECRET || "mysecretkey123";
+    const decoded = jwt.verify(token, secret);
+    const userId = decoded.id || decoded._id;
+
+    const { fullName, phone, walletAddress } = req.body;
+    const updates = {};
+    if (fullName !== undefined) updates.fullName = fullName.trim();
+    if (phone !== undefined) updates.phone = phone.trim();
+    if (walletAddress !== undefined) updates.walletAddress = walletAddress.trim();
+
+    const updatedUser = await User.findByIdAndUpdate(userId, updates, { new: true })
+      .select("-password -passwordHash")
+      .populate("ownerId", "fullName email phone status inheritanceStatus lastActiveDate walletAddress");
+
+    if (!updatedUser) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    // Also sync to Nominee collection if role is NOMINEE
+    if (updatedUser.role === "NOMINEE") {
+      await Nominee.findOneAndUpdate(
+        { email: updatedUser.email },
+        {
+          name: updatedUser.fullName,
+          phone: updatedUser.phone,
+          walletAddress: updatedUser.walletAddress,
+        }
+      ).catch(() => {});
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile updated successfully.",
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Profile update error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Failed to update profile." });
+  }
+}
+
 export default {
   register,
   login,
   getMe,
+  updateProfile,
 };

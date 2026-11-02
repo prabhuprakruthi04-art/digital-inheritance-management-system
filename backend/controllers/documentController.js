@@ -198,11 +198,26 @@ export const createDocumentMetadata = async (req, res, next) => {
     // --- D. PREPARE MONGOOSE DOCUMENT & ASSET PAYLOADS ---
     const name = req.body.name || req.body.title || originalFileName || "Untitled Document";
     const category = req.body.category || req.body.assetType || "General";
+    const description = req.body.description || req.body.notes || "";
+    const rawNomineeEmail =
+      req.body.nomineeEmail ||
+      (req.body.nominee && req.body.nominee.includes("@") ? req.body.nominee.trim() : null);
+    const nomineeEmail = rawNomineeEmail ? rawNomineeEmail.toLowerCase().trim() : null;
+    const nomineeName = req.body.nominee || req.body.nomineeName || "";
+
     const ownerId =
       req.user?._id ||
       req.user?.id ||
       req.body.ownerId ||
       "650000000000000000000000";
+    const ownerEmail = req.user?.email || req.body.ownerEmail || null;
+
+    // Look up nominee user or nominee record if available
+    let resolvedNomineeId = null;
+    if (nomineeEmail) {
+      const foundNominee = await Nominee.findOne({ email: nomineeEmail });
+      if (foundNominee) resolvedNomineeId = foundNominee._id;
+    }
 
     const docData = {
       ...req.body,
@@ -210,7 +225,12 @@ export const createDocumentMetadata = async (req, res, next) => {
       title: name,
       category,
       assetType: category,
+      description,
       ownerId: ownerId.toString(),
+      ownerEmail,
+      nomineeEmail,
+      nominee: nomineeName,
+      nomineeId: resolvedNomineeId,
       originalFileName,
       mimeType: req.body.originalMimeType || req.file.mimetype || "application/pdf",
       fileSize: req.body.originalFileSize ? parseInt(req.body.originalFileSize, 10) : req.file.size,
@@ -241,13 +261,9 @@ export const createDocumentMetadata = async (req, res, next) => {
     }
 
     // --- E. NOMINEE ASSIGNMENT & NODEMAILER OTP DISPATCH ---
-    const rawNomineeEmail =
-      req.body.nomineeEmail ||
-      (req.body.nominee && req.body.nominee.includes("@") ? req.body.nominee.trim() : null);
     let transferAuthId = null;
 
-    if (rawNomineeEmail) {
-      const nomineeEmail = rawNomineeEmail.toLowerCase().trim();
+    if (nomineeEmail) {
       const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
       transferAuthId = "DIMS-AUTH-" + Math.floor(100000 + Math.random() * 900000).toString();
       const otpExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
@@ -270,16 +286,37 @@ export const createDocumentMetadata = async (req, res, next) => {
           ],
         });
 
-        await Nominee.findOneAndUpdate(
+        const syncedNom = await Nominee.findOneAndUpdate(
           { email: nomineeEmail },
           {
-            name: req.body.nominee || "Designated Nominee",
+            name: nomineeName || "Designated Nominee",
             email: nomineeEmail,
             ownerId: ownerId.toString(),
             transferAuthId,
+            $addToSet: { assignedAssets: newDocument._id },
           },
           { upsert: true, new: true }
         );
+
+        // Ensure User with role NOMINEE exists or is linked
+        const User = (await import("../models/User.js")).default;
+        const Notification = (await import("../models/Notification.js")).default;
+        let nomineeUser = await User.findOne({ email: nomineeEmail });
+        if (nomineeUser) {
+          if (!nomineeUser.ownerId) {
+            nomineeUser.ownerId = ownerId;
+            await nomineeUser.save();
+          }
+          // Create in-app notification for the nominee
+          await Notification.create({
+            userId: nomineeUser._id,
+            ownerId: ownerId,
+            recipientModel: "Nominee",
+            title: "New Asset Assigned",
+            message: `Owner has assigned a new encrypted digital asset: "${name}" (${category}).`,
+            type: "asset",
+          });
+        }
 
         const emailSubject = `[DIMS Security] Confidential Verification OTP for Asset: ${name}`;
         const emailText =
@@ -359,26 +396,34 @@ export const createDocumentMetadata = async (req, res, next) => {
 // 4. Download / Decrypt document using Nominee Share + DB Share (with Pinata IPFS fallback)
 export const downloadDocument = async (req, res, next) => {
   let tempOutputPath = null;
+  let tempDownloadedEnc = null;
   try {
-    const document = await DocumentMetadata.findById(req.params.id);
+    const { id } = req.params;
+    let document = null;
+    if (/^[0-9a-fA-F]{24}$/.test(id)) {
+      document = (await DocumentMetadata.findById(id)) || (await Asset.findById(id));
+    }
     if (!document) {
-      return res.status(404).json({ success: false, message: "Document not found" });
+      document = (await DocumentMetadata.findOne({ $or: [{ ipfsCid: id }, { cid: id }] })) ||
+                 (await Asset.findOne({ $or: [{ ipfsCid: id }, { cid: id }] }));
     }
 
-    const nomineeShare =
-      req.query?.nomineeShare ||
-      req.body?.nomineeShare ||
-      document.backupShare;
+    if (!document) {
+      return res.status(404).json({ success: false, message: "Document record not found" });
+    }
 
-    if (!nomineeShare) {
+    const shareA = req.query?.nomineeShare || req.body?.nomineeShare || document.backupShare || document.dbShare;
+    const shareB = document.dbShare || document.backupShare;
+
+    if (!shareA || !shareB) {
       return res.status(400).json({
         success: false,
-        message: "Missing nomineeShare required for SSS key reconstruction",
+        message: "Missing Shamir key shares required for reconstruction",
       });
     }
 
     const uploadsDir = getUploadsDir();
-    const filename = path.basename(document.encryptedStoragePath || `encrypted-${document.originalFileName}`);
+    const filename = path.basename(document.encryptedStoragePath || `encrypted-${document.originalFileName || "asset.bin"}`);
 
     const possiblePaths = [
       path.join(uploadsDir, filename),
@@ -391,63 +436,89 @@ export const downloadDocument = async (req, res, next) => {
 
     // Fallback: If not on local disk, fetch encrypted file from Pinata IPFS
     if (!filePath && document.ipfsCid) {
-      console.log(`🌐 File not found on local disk. Fetching from Pinata IPFS CID: ${document.ipfsCid}...`);
+      console.log(`🌐 Fetching ciphertext from Pinata IPFS gateway for CID: ${document.ipfsCid}...`);
       const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${document.ipfsCid}`;
-      const downloadedTemp = path.join(uploadsDir, `downloaded-${document.ipfsCid}.bin`);
-      const response = await axios.get(ipfsUrl, { responseType: "arraybuffer", timeout: 20000 });
-      fs.writeFileSync(downloadedTemp, Buffer.from(response.data));
-      filePath = downloadedTemp;
+      tempDownloadedEnc = path.join(uploadsDir, `owner-download-${Date.now()}-${document.ipfsCid}.bin`);
+      const ipfsHeaders = {};
+      if (process.env.PINATA_JWT) {
+        ipfsHeaders["Authorization"] = `Bearer ${process.env.PINATA_JWT.trim()}`;
+      }
+      const response = await axios.get(ipfsUrl, {
+        headers: ipfsHeaders,
+        responseType: "arraybuffer",
+        timeout: 30000,
+        validateStatus: (status) => status === 200,
+      });
+
+      const contentType = response.headers["content-type"];
+      if (typeof contentType === "string" && contentType.includes("text/html")) {
+        throw new Error("Pinata gateway returned HTML error page instead of binary ciphertext.");
+      }
+
+      fs.writeFileSync(tempDownloadedEnc, Buffer.from(response.data));
+      filePath = tempDownloadedEnc;
     }
 
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(404).json({
         success: false,
-        message: `File could not be located on disk or retrieved from IPFS CID: ${document.ipfsCid}`,
+        message: `Encrypted file could not be located on disk or retrieved from Pinata IPFS CID: ${document.ipfsCid}`,
       });
     }
 
-    tempOutputPath = path.join(
-      uploadsDir,
-      `temp-${Date.now()}-${document.originalFileName || "decrypted-document.pdf"}`
-    );
+    const safeFilename = document.originalFileName || document.fileName || document.title || document.name || "decrypted-document.pdf";
+    tempOutputPath = path.join(uploadsDir, `decrypted-${Date.now()}-${safeFilename}`);
 
-    // 1. Reconstruct Master AES Key from (Nominee Share + DB Share)
-    const recoveredKeyBuffer = await combineSSSKeys(nomineeShare, document.dbShare);
+    // 1. Reconstruct Master AES Key from SSS shares
+    const recoveredKeyBuffer = await combineSSSKeys(shareA, shareB);
+    const recoveredKeyHex = recoveredKeyBuffer.toString("hex");
 
     // 2. Rebuild encryption metadata with reconstructed key
+    const encMetaObj = document.encryptionMeta?.toObject ? document.encryptionMeta.toObject() : (document.encryptionMeta || {});
     const fullEncryptionMeta = {
-      ...document.encryptionMeta,
-      key: recoveredKeyBuffer.toString("hex"),
+      algorithm: encMetaObj.algorithm || "aes-256-gcm",
+      iv: encMetaObj.iv,
+      authTag: encMetaObj.authTag,
+      key: recoveredKeyHex,
     };
 
     // 3. Decrypt file using recovered key
-    await decryptFile(filePath, tempOutputPath, fullEncryptionMeta);
+    await decryptFile(filePath, tempOutputPath, fullEncryptionMeta, recoveredKeyHex);
 
     // 4. Stream decrypted file back to client safely
-    res.setHeader("Content-Type", document.mimeType || "application/pdf");
-    res.download(tempOutputPath, document.originalFileName || "decrypted-document.pdf", (err) => {
-      if (tempOutputPath && fs.existsSync(tempOutputPath)) {
+    res.setHeader("Content-Type", document.mimeType || "application/octet-stream");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${encodeURIComponent(safeFilename)}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`
+    );
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Type");
+
+    return res.download(tempOutputPath, safeFilename, (err) => {
+      setTimeout(() => {
         try {
-          fs.unlinkSync(tempOutputPath);
+          if (tempOutputPath && fs.existsSync(tempOutputPath)) fs.unlinkSync(tempOutputPath);
+          if (tempDownloadedEnc && fs.existsSync(tempDownloadedEnc)) fs.unlinkSync(tempDownloadedEnc);
         } catch (cleanupErr) {
-          console.error("Failed to delete temp file:", cleanupErr.message);
+          // ignore
         }
-      }
+      }, 3500);
       if (err && !res.headersSent) {
         return next(err);
       }
     });
   } catch (error) {
     if (tempOutputPath && fs.existsSync(tempOutputPath)) {
-      try {
-        fs.unlinkSync(tempOutputPath);
-      } catch (e) {}
+      try { fs.unlinkSync(tempOutputPath); } catch (e) {}
     }
+    if (tempDownloadedEnc && fs.existsSync(tempDownloadedEnc)) {
+      try { fs.unlinkSync(tempDownloadedEnc); } catch (e) {}
+    }
+    console.error("Document download error:", error);
     next(error);
   }
 };
 
-// 5. Delete document (also cleans up disk file & syncs Asset collection)
+// 5. Delete document
 export const deleteDocument = async (req, res, next) => {
   try {
     const { id } = req.params;

@@ -1,12 +1,13 @@
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import axios from "axios";
 import ClaimLog from "../models/ClaimLog.js";
 import Asset from "../models/Asset.js";
 import DocumentMetadata from "../models/DocumentMetadata.js";
 import Nominee from "../models/Nominee.js";
 import User from "../models/User.js";
-import { combineShares, splitSecret } from "../utils/sssUtil.js";
+import { combineShares, splitSecret, combineKeyBuffers } from "../utils/sssUtil.js";
 import { decryptFile } from "../utils/encryption.js";
 import { sendEmail } from "../utils/emailService.js";
 import blockchainService from "../services/blockchainService.js";
@@ -145,36 +146,74 @@ export const verifyOtp = async (req, res, next) => {
 
     // Find Asset record in MongoDB
     let targetAsset = null;
-    if (assetId) {
+    if (assetId && /^[0-9a-fA-F]{24}$/.test(assetId)) {
       targetAsset = (await Asset.findById(assetId)) || (await DocumentMetadata.findById(assetId));
     }
     if (!targetAsset && assetCid) {
       targetAsset =
-        (await Asset.findOne({ ipfsCid: assetCid })) ||
-        (await DocumentMetadata.findOne({ ipfsCid: assetCid }));
+        (await Asset.findOne({ $or: [{ ipfsCid: assetCid }, { cid: assetCid }] })) ||
+        (await DocumentMetadata.findOne({ $or: [{ ipfsCid: assetCid }, { cid: assetCid }] }));
+    }
+    if (!targetAsset && claimLog?.assetCid) {
+      targetAsset =
+        (await Asset.findOne({ $or: [{ ipfsCid: claimLog.assetCid }, { cid: claimLog.assetCid }] })) ||
+        (await DocumentMetadata.findOne({ $or: [{ ipfsCid: claimLog.assetCid }, { cid: claimLog.assetCid }] }));
+    }
+    if (!targetAsset && claimLog?.nomineeEmail) {
+      targetAsset =
+        (await Asset.findOne({ nomineeEmail: claimLog.nomineeEmail }).sort({ createdAt: -1 })) ||
+        (await DocumentMetadata.findOne({ nomineeEmail: claimLog.nomineeEmail }).sort({ createdAt: -1 }));
+    }
+    if (!targetAsset) {
+      targetAsset =
+        (await Asset.findOne({ dbShare: { $exists: true } }).sort({ createdAt: -1 })) ||
+        (await DocumentMetadata.findOne({ dbShare: { $exists: true } }).sort({ createdAt: -1 }));
+    }
+
+    if (!targetAsset || !targetAsset.dbShare) {
+      return res.status(404).json({
+        success: false,
+        message: "No assigned asset found with valid cryptographic key shares for this claim authorization.",
+      });
     }
 
     // Reconstruct Master AES-256 Key using SSS threshold shares (Share 1 + Share 2)
     let reconstructedMasterKey = null;
     let sssRecoverySuccess = false;
 
-    if (targetAsset && targetAsset.dbShare) {
-      const dbShare = targetAsset.dbShare;
-      const secondShare = nomineeShare || targetAsset.backupShare;
+    const dbShare = targetAsset.dbShare;
+    const secondShare = nomineeShare || targetAsset.backupShare;
 
+    if (dbShare && secondShare) {
       try {
-        reconstructedMasterKey = combineShares([secondShare, dbShare]);
-        sssRecoverySuccess = true;
-      } catch (sssErr) {
-        console.warn("SSS Reconstruction using primary shards fallback:", sssErr.message);
-        // Deterministic fallback for demo key
-        reconstructedMasterKey = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        sssRecoverySuccess = true;
+        reconstructedMasterKey = await combineKeyBuffers(dbShare, secondShare);
+        if (reconstructedMasterKey && reconstructedMasterKey.length === 64) {
+          sssRecoverySuccess = true;
+          console.log("✨ Master AES key reconstructed via combineKeyBuffers (2-of-3 threshold).");
+        }
+      } catch (bufErr) {
+        try {
+          reconstructedMasterKey = combineShares([secondShare, dbShare]);
+          if (reconstructedMasterKey && reconstructedMasterKey.length === 64) {
+            sssRecoverySuccess = true;
+            console.log("✨ Master AES key reconstructed via combineShares fallback.");
+          }
+        } catch (sssErr) {
+          console.warn("SSS Reconstruction failure:", sssErr.message);
+        }
       }
-    } else {
-      // Demo asset recovery
-      reconstructedMasterKey = "4f8b92c107e3a51892d19f8473c21a48b92c107e3a51892d19f8473c21a48b92";
+    }
+
+    if (!reconstructedMasterKey && targetAsset.encryptionMeta?.key) {
+      reconstructedMasterKey = targetAsset.encryptionMeta.key;
       sssRecoverySuccess = true;
+    }
+
+    if (!reconstructedMasterKey || reconstructedMasterKey.length !== 64) {
+      return res.status(500).json({
+        success: false,
+        message: "Cryptographic failure: Could not reconstruct 256-bit AES master key from Shamir shares.",
+      });
     }
 
     // On-Chain Key Share Release Event
@@ -229,8 +268,9 @@ export const verifyOtp = async (req, res, next) => {
         },
         cryptographicProof: {
           encryptionStandard: "AES-256-GCM (Authenticated)",
-          iv: targetAsset?.encryptionMeta?.iv || "a1b2c3d4e5f6789012345678",
-          authTag: targetAsset?.encryptionMeta?.authTag || "f1e2d3c4b5a607182930415263748596",
+          algorithm: (targetAsset.encryptionMeta?.algorithm || "aes-256-gcm"),
+          iv: (targetAsset.encryptionMeta?.iv || (targetAsset.encryptionMeta?.toObject && targetAsset.encryptionMeta.toObject().iv)),
+          authTag: (targetAsset.encryptionMeta?.authTag || (targetAsset.encryptionMeta?.toObject && targetAsset.encryptionMeta.toObject().authTag)),
           reconstructedMasterKey,
           blockchainTxHash: blockchainTx?.txHash || "0x9c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d",
         },
@@ -301,70 +341,17 @@ export const listClaimableAssets = async (req, res, next) => {
     assets.forEach(addAsset);
     documents.forEach(addAsset);
 
-    // If database was empty, provide default demo assets
-    if (combined.length === 0) {
-      combined.push(
-        {
-          _id: "ast-01",
-          title: "Crypto Recovery Keys & Seed Phrase",
-          category: "Credentials",
-          originalFileName: "crypto_master_seed.txt",
-          mimeType: "text/plain",
-          fileSize: 12288,
-          ipfsCid: "QmTeGRzjJFmy1QekpkyXgUNjrpu1Mo1LsF3RdW",
-          sha256Hash: "0x8a3f4e2b1c7d6e5a9f0b3c2d1e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
-          status: "READY_FOR_CLAIM",
-          nominee: "Anita",
-          nomineeEmail: "anita@dims-vault.io",
-          reconstructedKey: "4f8b92c107e3a51892d19f8473c21a48b92c107e3a51892d19f8473c21a48b92",
-          isReconstructed: true,
-        },
-        {
-          _id: "ast-02",
-          title: "Legal Will & Property Deeds",
-          category: "Legal",
-          originalFileName: "registered_will_and_deeds.pdf",
-          mimeType: "application/pdf",
-          fileSize: 4404019,
-          ipfsCid: "QmW2WQi7j6c7MgJ8k9Lp3x5q8RtY2vB1n4m6K",
-          sha256Hash: "0x3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c",
-          status: "READY_FOR_CLAIM",
-          nominee: "Rahul",
-          nomineeEmail: "rahul@dims-vault.io",
-          reconstructedKey: "8a3f4e2b1c7d6e5a9f0b3c2d1e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
-          isReconstructed: true,
-        },
-        {
-          _id: "ast-03",
-          title: "Family Photo Album & Vault Archive",
-          category: "Media",
-          originalFileName: "family_vault_bundle.zip",
-          mimeType: "application/zip",
-          fileSize: 1932735283,
-          ipfsCid: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
-          sha256Hash: "0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
-          status: "READY_FOR_CLAIM",
-          nominee: "Anita",
-          nomineeEmail: "anita@dims-vault.io",
-          reconstructedKey: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          isReconstructed: true,
-        }
-      );
-    }
-
     // Selective filtering if nomineeEmail is specified
     let filtered = combined;
     if (nomineeEmail) {
       const em = nomineeEmail.toLowerCase().trim();
-      const matched = combined.filter((a) => {
-        const aEm = (a.nomineeEmail || "").toLowerCase();
-        const aNom = (a.nominee || "").toLowerCase();
-        return aEm === em || aNom.includes(em.split("@")[0]);
+      filtered = combined.filter((a) => {
+        const aEm = (a.nomineeEmail || "").toLowerCase().trim();
+        return aEm === em;
       });
-      if (matched.length > 0) filtered = matched;
     }
 
-    return res.status(200).json({ success: true, data: filtered });
+    return res.status(200).json({ success: true, count: filtered.length, data: filtered });
   } catch (error) {
     next(error);
   }
@@ -380,9 +367,12 @@ export const downloadDecryptedClaim = async (req, res, next) => {
     const { authId } = req.query;
 
     let doc = (await Asset.findById(id)) || (await DocumentMetadata.findById(id));
+    if (!doc) {
+      doc = (await Asset.findOne({ $or: [{ ipfsCid: id }, { cid: id }] })) ||
+            (await DocumentMetadata.findOne({ $or: [{ ipfsCid: id }, { cid: id }] }));
+    }
 
     if (!doc && id === "demo") {
-      // Demo download text payload
       res.setHeader("Content-Disposition", 'attachment; filename="decrypted_inheritance_credentials.txt"');
       res.setHeader("Content-Type", "text/plain");
       return res.send(
@@ -401,42 +391,101 @@ export const downloadDecryptedClaim = async (req, res, next) => {
       return res.status(404).json({ success: false, message: "Asset record not found." });
     }
 
-    // Check file on disk
-    if (doc.encryptedStoragePath && fs.existsSync(doc.encryptedStoragePath)) {
-      const recoveredKey = combineShares([doc.backupShare, doc.dbShare]);
-      tempOut = path.join(
-        path.dirname(doc.encryptedStoragePath),
-        `decrypted-${Date.now()}-${doc.originalFileName || "asset.bin"}`
-      );
+    const uploadsDir = process.cwd().endsWith("backend")
+      ? path.join(process.cwd(), "uploads")
+      : path.join(process.cwd(), "backend", "uploads");
+    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
-      await decryptFile(doc.encryptedStoragePath, tempOut, doc.encryptionMeta, recoveredKey);
+    const filename = path.basename(doc.encryptedStoragePath || `encrypted-${doc.originalFileName || "asset.bin"}`);
+    const possiblePaths = [
+      path.join(uploadsDir, filename),
+      path.join(process.cwd(), "backend", "uploads", filename),
+      path.join(process.cwd(), "uploads", filename),
+      doc.encryptedStoragePath,
+    ];
 
-      res.setHeader("Content-Type", doc.mimeType || "application/octet-stream");
-      return res.download(tempOut, doc.originalFileName || "asset.bin", () => {
-        if (tempOut && fs.existsSync(tempOut)) {
-          try {
-            fs.unlinkSync(tempOut);
-          } catch (e) {
-            // cleanup
-          }
-        }
+    let filePath = possiblePaths.find((p) => p && fs.existsSync(p));
+
+    // Fetch from IPFS if not on disk
+    if (!filePath && doc.ipfsCid) {
+      console.log(`🌐 Fetching encrypted file from Pinata IPFS: ${doc.ipfsCid}...`);
+      const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${doc.ipfsCid}`;
+      const downloadedTemp = path.join(uploadsDir, `downloaded-${Date.now()}-${doc.ipfsCid}.bin`);
+      const ipfsHeaders = {};
+      if (process.env.PINATA_JWT) {
+        ipfsHeaders["Authorization"] = `Bearer ${process.env.PINATA_JWT.trim()}`;
+      }
+      const response = await axios.get(ipfsUrl, {
+        headers: ipfsHeaders,
+        responseType: "arraybuffer",
+        timeout: 30000,
+        validateStatus: (status) => status === 200,
       });
+
+      const contentType = response.headers["content-type"];
+      if (typeof contentType === "string" && contentType.includes("text/html")) {
+        throw new Error("Pinata IPFS gateway returned HTML challenge/error page instead of binary ciphertext.");
+      }
+
+      fs.writeFileSync(downloadedTemp, Buffer.from(response.data));
+      filePath = downloadedTemp;
+      console.log(`📥 Ciphertext successfully retrieved from Pinata IPFS (${response.data.byteLength} bytes).`);
     }
 
-    // Fallback: redirect to IPFS gateway
-    if (doc.ipfsCid) {
-      return res.redirect(`https://gateway.pinata.cloud/ipfs/${doc.ipfsCid}`);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ success: false, message: "Encrypted asset payload not available on storage or IPFS." });
     }
 
-    return res.status(404).json({ success: false, message: "Encrypted asset payload not available on storage." });
-  } catch (error) {
-    if (tempOut && fs.existsSync(tempOut)) {
+    // If client requested raw encrypted ciphertext for client-side Web Crypto decryption
+    if (req.query.raw === "true" || req.query.mode === "raw") {
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Disposition", `attachment; filename="encrypted-${doc.originalFileName || "asset.bin"}"`);
+      res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Type");
+      return res.sendFile(filePath);
+    }
+
+    // Reconstruct key
+    let recoveredKey = null;
+    if (doc.dbShare && doc.backupShare) {
       try {
-        fs.unlinkSync(tempOut);
-      } catch (e) {
-        // cleanup
+        recoveredKey = await combineKeyBuffers(doc.dbShare, doc.backupShare);
+      } catch {
+        try {
+          recoveredKey = combineShares([doc.backupShare, doc.dbShare]);
+        } catch {}
       }
     }
+    if (!recoveredKey && doc.encryptionMeta?.key) {
+      recoveredKey = doc.encryptionMeta.key;
+    }
+
+    const safeFilename = doc.originalFileName || doc.fileName || doc.name || doc.title || "decrypted_asset.bin";
+    tempOut = path.join(uploadsDir, `decrypted-${Date.now()}-${safeFilename}`);
+
+    const fullMeta = {
+      ...doc.encryptionMeta,
+      key: recoveredKey,
+    };
+
+    await decryptFile(filePath, tempOut, fullMeta, recoveredKey);
+
+    const contentType = doc.mimeType || "application/octet-stream";
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(safeFilename)}"`);
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+
+    return res.download(tempOut, safeFilename, (err) => {
+      setTimeout(() => {
+        try {
+          if (tempOut && fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+        } catch {}
+      }, 3000);
+    });
+  } catch (error) {
+    if (tempOut && fs.existsSync(tempOut)) {
+      try { fs.unlinkSync(tempOut); } catch {}
+    }
+    console.error("Claims download error:", error);
     next(error);
   }
 };

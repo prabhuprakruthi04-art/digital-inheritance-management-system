@@ -3,9 +3,15 @@ import mongoose from "mongoose";
 const documentMetadataSchema = new mongoose.Schema(
   {
     ownerId: { type: String, required: true, index: true },
-    ownerEmail: { type: String, trim: true },
+    ownerEmail: { type: String, trim: true, lowercase: true },
+    nomineeId: { type: mongoose.Schema.Types.ObjectId, ref: "Nominee" },
+    nomineeEmail: { type: String, trim: true, lowercase: true, index: true },
+    nominee: { type: String, trim: true },
+    description: { type: String, trim: true, default: "" },
     name: { type: String, required: true, trim: true },
+    title: { type: String, trim: true },
     category: { type: String, required: true, trim: true },
+    assetType: { type: String, trim: true },
     originalFileName: { type: String },
     mimeType: { type: String },
     fileSize: { type: Number },
@@ -24,11 +30,12 @@ const documentMetadataSchema = new mongoose.Schema(
     ipfsGatewayUrl: { type: String },
     status: {
       type: String,
-      enum: ["pending", "encrypting", "uploading", "synced", "failed"],
-      default: "pending",
+      enum: ["pending", "encrypting", "uploading", "synced", "failed", "CLAIMED", "SYNCED", "ENCRYPTED", "PENDING"],
+      default: "synced",
     },
     blockchainTxHash: { type: String, index: true },
     integrityHash: { type: String },
+    sha256Hash: { type: String },
   },
   { timestamps: true }
 );
