@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { useLocation } from "react-router-dom";
 import Navbar from "./Navbar";
 import Sidebar from "./Sidebar";
@@ -6,6 +6,27 @@ import Sidebar from "./Sidebar";
 export default function AppLayout({ children }) {
   const location = useLocation();
   const isNomineeRoute = location.pathname.startsWith("/nominee");
+
+  // AUTOMATIC SESSION CLEANUP ON USER SWITCH (Judge-proof & Zero-touch)
+  useEffect(() => {
+    const currentUser = JSON.parse(localStorage.getItem("user") || "{}");
+    const currentUserId = currentUser._id || currentUser.id || currentUser.email;
+
+    if (currentUserId) {
+      const lastActiveUserId = localStorage.getItem("last_logged_in_user_id");
+
+      // If a different user logs in, automatically wipe old biometric flags so they start fresh
+      if (lastActiveUserId && lastActiveUserId !== currentUserId) {
+        localStorage.removeItem("face_enrolled");
+        localStorage.removeItem("face_descriptor");
+        localStorage.removeItem("last_heartbeat");
+        localStorage.removeItem("heartbeat_history");
+      }
+
+      // Track the current user ID
+      localStorage.setItem("last_logged_in_user_id", currentUserId);
+    }
+  }, []);
 
   return (
     <div

@@ -1,3 +1,4 @@
+
 import React, { useRef } from "react";
 import Webcam from "react-webcam";
 
@@ -11,9 +12,12 @@ export default function FaceCamera({ onCapture }) {
   const webcamRef = useRef(null);
 
   const capture = () => {
-    const image = webcamRef.current.getScreenshot();
+    const image = webcamRef.current?.getScreenshot();
 
-    if (!image) return;
+    if (!image) {
+      alert("Unable to capture image. Please check camera permission.");
+      return;
+    }
 
     onCapture(image);
   };
@@ -29,6 +33,7 @@ export default function FaceCamera({ onCapture }) {
       />
 
       <button
+        type="button"
         onClick={capture}
         className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700"
       >

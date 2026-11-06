@@ -1,190 +1,318 @@
-import React, { useRef, useState, useEffect } from "react";
-import Webcam from "react-webcam";
+
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { Camera, RefreshCw, CheckCircle, ShieldCheck } from "lucide-react";
+import {
+  Camera,
+  CheckCircle,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import toast from "react-hot-toast";
 import * as faceapi from "@vladmandic/face-api";
 
-import AppLayout from "../../../components/layout/AppLayout";
-import API from "../../../services/api";
+// CORRECTED IMPORT PATHS
+import FaceCamera from "../components/face/FaceCamera";
+import API from "../services/api";
 
-const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model";
+const MODEL_URL =
+  "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model";
 
 export default function FaceEnrollment() {
-  const webcamRef = useRef(null);
   const navigate = useNavigate();
 
-  const [image, setImage] = useState(null);
+  const [cameraStarted, setCameraStarted] = useState(false);
+  const [capturedImage, setCapturedImage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [modelsLoaded, setModelsLoaded] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
+  const [error, setError] = useState("");
 
+  // Get the logged-in owner's MongoDB ID
+  const getOwnerId = () => {
+    try {
+      const user = JSON.parse(localStorage.getItem("user") || "{}");
+      return user._id || user.id || null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Load face recognition models
   useEffect(() => {
+    let isMounted = true;
+
     const loadModels = async () => {
       try {
+        await faceapi.tf.setBackend("cpu");
         await faceapi.tf.ready();
+
         await Promise.all([
           faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
           faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
           faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
         ]);
-        setModelsLoaded(true);
+
+        if (isMounted) {
+          setModelsLoaded(true);
+          setError("");
+        }
       } catch (err) {
-        console.error("Model Loading Error:", err);
-        setErrorMsg("Failed to load AI face detection models. Please refresh.");
+        console.error("Face model loading error:", err);
+
+        if (isMounted) {
+          setError(
+            "Unable to load face recognition models. Please check your internet connection and refresh."
+          );
+        }
       }
     };
 
     loadModels();
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
-  const capture = () => {
-    if (webcamRef.current) {
-      const screenshot = webcamRef.current.getScreenshot();
-      if (!screenshot) {
-        setErrorMsg("Unable to access camera feed. Please check webcam permissions.");
-        return;
-      }
-      setImage(screenshot);
-      setErrorMsg("");
-    }
-  };
-
-  const retake = () => {
-    setImage(null);
-    setErrorMsg("");
-  };
-
+  // Extract the 128-dimensional face descriptor
   const extractFaceDescriptor = async (imageSrc) => {
-    const img = document.createElement("img");
-    img.src = imageSrc;
+    const image = document.createElement("img");
+    image.src = imageSrc;
 
     await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = () => reject(new Error("Failed to process camera image."));
+      image.onload = resolve;
+      image.onerror = () =>
+        reject(new Error("Could not process captured image."));
     });
 
-    const detection = await faceapi
+    const result = await faceapi
       .detectSingleFace(
-        img,
-        new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 })
+        image,
+        new faceapi.TinyFaceDetectorOptions({
+          inputSize: 320,
+          scoreThreshold: 0.5,
+        })
       )
       .withFaceLandmarks()
       .withFaceDescriptor();
 
-    if (!detection) {
-      throw new Error("No face detected! Please center your face in clear lighting.");
+    if (!result) {
+      throw new Error(
+        "No face detected. Please capture your face clearly."
+      );
     }
 
-    return Array.from(detection.descriptor);
+    return Array.from(result.descriptor);
   };
 
+  // Receive captured image from FaceCamera
+  const handleCapture = (image) => {
+    setCapturedImage(image);
+    setCameraStarted(false);
+    setError("");
+  };
+
+  // Register face with backend
   const handleEnroll = async () => {
+    const ownerId = getOwnerId();
+
+    if (!ownerId) {
+      setError("Your login session is missing. Please log in again.");
+      return;
+    }
+
+    if (!capturedImage) {
+      setError("Please capture your face first.");
+      return;
+    }
+
     try {
       setLoading(true);
-      setErrorMsg("");
+      setError("");
 
-      const user = JSON.parse(localStorage.getItem("user") || "{}");
-      const ownerId = user._id || user.id || "demo-owner-id";
-
-      const faceDescriptor = await extractFaceDescriptor(image);
-
-      try {
-        const response = await API.post("/biometrics/enroll-face", {
-          ownerId,
-          faceDescriptor,
-        });
-
-        if (response.data?.success) {
-          alert("Face profile registered successfully!");
-          navigate("/owner");
-          return;
-        }
-      } catch (apiErr) {
-        console.warn("API offline, saving locally:", apiErr.message);
+      if (!modelsLoaded) {
+        throw new Error(
+          "Face recognition models are still loading."
+        );
       }
 
-      localStorage.setItem("face_enrolled", "true");
-      localStorage.setItem("face_descriptor", JSON.stringify(faceDescriptor));
+      // Extract face descriptor from captured image
+      const faceDescriptor =
+        await extractFaceDescriptor(capturedImage);
 
-      alert("Face profile registered successfully!");
-      navigate("/owner");
+      // Send only the descriptor and owner ID to backend
+      const response = await API.post(
+        "/biometrics/enroll-face",
+        {
+          ownerId,
+          faceDescriptor,
+        }
+      );
+
+      if (!response.data?.success) {
+        throw new Error(
+          response.data?.message || "Face enrollment failed."
+        );
+      }
+
+      // Save enrollment status for this owner
+      localStorage.setItem(
+        `face_enrolled_${ownerId}`,
+        "true"
+      );
+
+      toast.success("Face enrolled successfully!");
+
+      navigate("/owner/heartbeat", { replace: true });
     } catch (err) {
-      console.error("Enrollment Error:", err);
-      setErrorMsg(err.message || "Failed to register face profile.");
-    } font-medium finally {
+      console.error("Enrollment error:", err);
+
+      const message =
+        err.response?.data?.message ||
+        err.message ||
+        "Face enrollment failed.";
+
+      setError(message);
+      toast.error(message);
+    } finally {
       setLoading(false);
     }
   };
 
+  // Retake captured image
+  const handleRetake = () => {
+    setCapturedImage(null);
+    setError("");
+  };
+
   return (
-    <AppLayout>
-      <div className="max-w-3xl mx-auto bg-white rounded-2xl shadow-lg p-8 my-6 border border-slate-200">
-        <div className="flex items-center justify-between mb-6">
-          <div>
-            <h1 className="text-3xl font-black text-slate-900">Face Profile Enrollment</h1>
-            <p className="text-slate-500 text-xs mt-1 font-medium">
-              Capture your biometric identity for proof-of-life checks.
-            </p>
+    <div className="flex min-h-screen items-center justify-center bg-gray-100 px-4 py-8">
+      <div className="w-full max-w-2xl rounded-2xl bg-white p-8 shadow-xl">
+
+        {/* Page Heading */}
+        <div className="mb-8 text-center">
+          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-indigo-100">
+            <ShieldCheck
+              size={34}
+              className="text-indigo-600"
+            />
           </div>
-          <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl">
-            <ShieldCheck size={28} />
-          </div>
+
+          <h1 className="text-3xl font-bold text-gray-900">
+            Face Registration & Enrollment
+          </h1>
+
+          <p className="mt-2 text-gray-500">
+            Capture your facial biometrics to initialize your
+            proof-of-life security profile.
+          </p>
         </div>
 
-        {errorMsg && (
-          <div className="mb-6 p-4 bg-red-50 text-red-600 rounded-xl text-xs font-semibold border border-red-200 text-center">
-            ✕ {errorMsg}
+        {/* Error Message */}
+        {error && (
+          <div className="mb-6 flex items-start gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-red-700">
+            <X size={20} className="mt-0.5 shrink-0" />
+            <p className="text-sm">{error}</p>
           </div>
         )}
 
-        <div className="overflow-hidden rounded-2xl bg-slate-900 aspect-video flex items-center justify-center relative shadow-inner">
-          {!image ? (
-            <Webcam
-              ref={webcamRef}
-              audio={false}
-              screenshotFormat="image/jpeg"
-              className="w-full h-full object-cover"
-              videoConstraints={{ facingMode: "user" }}
+        {/* Start Camera */}
+        {!cameraStarted && !capturedImage && (
+          <div className="rounded-xl border border-dashed border-gray-300 bg-gray-50 p-10 text-center">
+            <Camera
+              size={48}
+              className="mx-auto mb-4 text-gray-400"
             />
-          ) : (
-            <img src={image} alt="Captured Frame" className="w-full h-full object-cover" />
-          )}
-        </div>
 
-        <div className="flex justify-center gap-4 mt-8">
-          {!image ? (
+            <h2 className="text-xl font-semibold text-gray-900">
+              Camera Feed Ready
+            </h2>
+
+            <p className="mx-auto mt-2 max-w-md text-sm text-gray-500">
+              Position your face clearly in front of the camera
+              and click below to start scanning.
+            </p>
+
             <button
               type="button"
-              onClick={capture}
+              onClick={() => {
+                setError("");
+                setCameraStarted(true);
+              }}
               disabled={!modelsLoaded}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white px-8 py-3.5 rounded-xl flex items-center gap-2 cursor-pointer font-bold text-xs uppercase tracking-wider shadow-lg disabled:opacity-50 transition"
+              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-6 py-3 font-semibold text-white shadow hover:bg-indigo-700 cursor-pointer disabled:opacity-50"
             >
-              <Camera size={18} />
-              {modelsLoaded ? "Capture Face" : "Loading AI Models..."}
+              <Camera size={19} />
+
+              {modelsLoaded
+                ? "Start Face Scan"
+                : "Loading AI Models..."}
             </button>
-          ) : (
-            <>
+          </div>
+        )}
+
+        {/* Camera Component */}
+        {cameraStarted && !capturedImage && (
+          <div>
+            <FaceCamera onCapture={handleCapture} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setCameraStarted(false);
+                setError("");
+              }}
+              className="mt-5 flex w-full items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white px-5 py-3 font-medium text-gray-700 hover:bg-gray-50 cursor-pointer"
+            >
+              <X size={18} />
+              Cancel Scan
+            </button>
+          </div>
+        )}
+
+        {/* Captured Image Preview */}
+        {capturedImage && (
+          <div className="flex flex-col items-center">
+            <p className="mb-4 font-medium text-gray-700">
+              Captured Face Preview
+            </p>
+
+            <img
+              src={capturedImage}
+              alt="Captured face enrollment"
+              className="w-80 rounded-lg border shadow"
+            />
+
+            <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+
+              {/* Retake Button */}
               <button
                 type="button"
-                onClick={retake}
-                className="bg-slate-200 hover:bg-slate-300 text-slate-700 px-6 py-3.5 rounded-xl flex items-center gap-2 cursor-pointer font-bold text-xs uppercase tracking-wider transition"
+                onClick={handleRetake}
+                disabled={loading}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-gray-600 px-5 py-3 font-medium text-white hover:bg-gray-700 disabled:opacity-50 cursor-pointer"
               >
-                <RefreshCw size={18} /> Retake
+                <RefreshCw size={18} />
+                Retake
               </button>
 
+              {/* Complete Registration */}
               <button
                 type="button"
                 onClick={handleEnroll}
-                disabled={loading}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white px-8 py-3.5 rounded-xl flex items-center gap-2 cursor-pointer font-bold text-xs uppercase tracking-wider shadow-lg disabled:opacity-50 transition"
+                disabled={loading || !modelsLoaded}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-green-600 px-5 py-3 font-medium text-white hover:bg-green-700 disabled:opacity-50 cursor-pointer"
               >
                 <CheckCircle size={18} />
-                {loading ? "Registering..." : "Save Face Profile"}
+
+                {loading
+                  ? "Registering Face..."
+                  : "Complete Registration"}
               </button>
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        )}
       </div>
-    </AppLayout>
+    </div>
   );
 }

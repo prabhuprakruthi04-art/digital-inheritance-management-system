@@ -1,4 +1,4 @@
-// backend/models/User.js
+
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -37,13 +37,15 @@ const userSchema = new mongoose.Schema(
       default: "OWNER",
       set: (val) => (val ? val.toUpperCase() : "OWNER"),
     },
-    // Relationship: Links a nominee to the assigned asset owner via MongoDB ObjectId
+
+    // Links a nominee to the assigned asset owner
     ownerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       default: null,
       index: true,
     },
+
     status: {
       type: String,
       enum: ["ACTIVE", "INACTIVE", "LOCKED"],
@@ -101,6 +103,8 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
+    // Biometric verification audit history
     verificationHistory: [
       {
         timestamp: {
@@ -115,18 +119,23 @@ const userSchema = new mongoose.Schema(
           type: String,
           default: "Biometric Face Verification",
         },
+        confidenceScore: {
+          type: Number,
+          default: null,
+        },
       },
     ],
   },
   { timestamps: true }
 );
 
-// Pre-save hook: Hash passwords with bcrypt (10 rounds) before persisting
+// Pre-save hook: Hash passwords with bcrypt
 userSchema.pre("save", async function () {
-  // If plain password field was updated
   if (this.password && (this.isModified("password") || !this.passwordHash)) {
-    // Prevent double hashing if password already looks like a bcrypt hash
-    if (!this.password.startsWith("$2a$") && !this.password.startsWith("$2b$")) {
+    if (
+      !this.password.startsWith("$2a$") &&
+      !this.password.startsWith("$2b$")
+    ) {
       const salt = await bcrypt.genSalt(10);
       const hash = await bcrypt.hash(this.password, salt);
       this.password = hash;
@@ -139,17 +148,18 @@ userSchema.pre("save", async function () {
   }
 });
 
-// Instance method: Verify candidate password against stored bcrypt hash
+// Verify candidate password
 userSchema.methods.comparePassword = async function (candidatePassword) {
   const hash = this.passwordHash || this.password;
   if (!hash || !candidatePassword) return false;
   return bcrypt.compare(candidatePassword, hash);
 };
 
-// Instance method: Generate real signed JWT token for authentication
+// Generate signed JWT token
 userSchema.methods.generateAuthToken = function () {
   const secret = process.env.JWT_SECRET || "mysecretkey123";
   const normalizedRole = this.role ? this.role.toUpperCase() : "OWNER";
+
   return jwt.sign(
     {
       id: this._id,
@@ -165,4 +175,5 @@ userSchema.methods.generateAuthToken = function () {
 };
 
 const User = mongoose.model("User", userSchema);
+
 export default User;

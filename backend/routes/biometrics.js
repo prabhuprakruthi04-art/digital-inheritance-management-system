@@ -1,132 +1,180 @@
+
 import { Router } from "express";
 import User from "../models/User.js";
 
 const router = Router();
 
-// POST /enroll-face
+const THRESHOLD = 0.6;
+
+const isValidDescriptor = (descriptor) =>
+  Array.isArray(descriptor) &&
+  descriptor.length === 128 &&
+  descriptor.every(
+    (value) => typeof value === "number" && Number.isFinite(value)
+  );
+
+const calculateDistance = (a, b) => {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return Infinity;
+  }
+
+  return Math.sqrt(
+    a.reduce((sum, value, index) => {
+      return sum + Math.pow(value - b[index], 2);
+    }, 0)
+  );
+};
+
+// Calculate face similarity score from distance
+const calculateConfidence = (distance) => {
+  if (!Number.isFinite(distance)) return 0;
+
+  return Math.max(
+    0,
+    Math.min(100, (1 - distance / THRESHOLD) * 100)
+  );
+};
+
+// POST /api/biometrics/enroll-face
 router.post("/enroll-face", async (req, res) => {
   try {
     const { ownerId, faceDescriptor } = req.body;
 
-    if (!ownerId || !faceDescriptor) {
+    if (!ownerId || !isValidDescriptor(faceDescriptor)) {
       return res.status(400).json({
         success: false,
-        message: "Missing ownerId or faceDescriptor.",
+        message: "A valid owner ID and 128-value face descriptor are required.",
       });
     }
 
     const user = await User.findById(ownerId);
-    if (!user) {
+
+    if (!user || !["OWNER"].includes(String(user.role).toUpperCase())) {
       return res.status(404).json({
         success: false,
-        message: "User not found in database.",
+        message: "Owner account not found.",
       });
     }
 
+    // Save the descriptor only in this owner's MongoDB record.
     user.faceDescriptor = faceDescriptor;
     user.status = "ACTIVE";
     user.lastActiveDate = new Date();
+
+    user.verificationHistory.unshift({
+      timestamp: new Date(),
+      status: "Enrolled",
+      method: "Face Biometrics Enrollment",
+      confidenceScore: null,
+    });
 
     await user.save();
 
     return res.status(200).json({
       success: true,
       message: "Face profile registered successfully!",
-      user: {
-        id: user._id,
-        status: user.status,
-        lastActiveDate: user.lastActiveDate,
-      },
     });
   } catch (error) {
-    console.error("Enrollment Error:", error);
+    console.error("Face enrollment error:", error);
+
     return res.status(500).json({
       success: false,
-      message: error.message || "Failed to enroll face profile.",
+      message: "Failed to enroll face profile.",
     });
   }
 });
 
-// POST /verify-face
+// POST /api/biometrics/verify-face
 router.post("/verify-face", async (req, res) => {
   try {
     const { ownerId, faceDescriptor } = req.body;
 
-    if (!ownerId || !faceDescriptor) {
+    if (!ownerId || !isValidDescriptor(faceDescriptor)) {
       return res.status(400).json({
         success: false,
-        message: "Missing ownerId or faceDescriptor.",
+        message: "A valid owner ID and 128-value face descriptor are required.",
       });
     }
 
     const user = await User.findById(ownerId);
-    if (!user || !user.faceDescriptor || user.faceDescriptor.length === 0) {
+
+    if (!user || !["OWNER"].includes(String(user.role).toUpperCase())) {
       return res.status(404).json({
         success: false,
-        message: "No enrolled face profile found. Please enroll first.",
+        message: "Owner account not found.",
       });
     }
 
-    const calculateDistance = (a, b) =>
-      Math.sqrt(a.reduce((sum, val, i) => sum + Math.pow(val - b[i], 2), 0));
-
-    const distance = calculateDistance(user.faceDescriptor, faceDescriptor);
-    const THRESHOLD = 0.6;
-
-    if (distance <= THRESHOLD) {
-      const now = new Date();
-      user.lastActiveDate = now;
-      user.status = "ACTIVE";
-      user.inheritanceStatus = "ACTIVE";
-      user.inactivityWarningCount = 0;
-      user.lastTierNotified = 0;
-
-      if (!user.verificationHistory) {
-        user.verificationHistory = [];
-      }
-
-      user.verificationHistory.unshift({
-        verifiedAt: now,
-        method: "Face Biometrics",
-        status: "SUCCESS",
-        confidenceScore: (100 - distance * 100).toFixed(1) + "%",
+    if (!isValidDescriptor(user.faceDescriptor)) {
+      return res.status(404).json({
+        success: false,
+        message: "No valid face profile found. Please enroll first.",
       });
+    }
 
-      await user.save();
+    // Compare enrolled and captured face descriptors
+    const distance = calculateDistance(
+      user.faceDescriptor,
+      faceDescriptor
+    );
 
-      return res.status(200).json({
-        success: true,
-        match: true,
-        message: "Identity verified! Heartbeat timer reset successfully.",
-        user: {
-          status: user.status,
-          lastActiveDate: user.lastActiveDate,
-          verificationHistory: user.verificationHistory,
-        },
-      });
-    } else {
+    // Calculate similarity score
+    const confidenceScore = calculateConfidence(distance);
+
+    // Reject if distance exceeds the matching threshold
+    if (distance > THRESHOLD) {
       return res.status(401).json({
         success: false,
         match: false,
         message: "Face verification failed. Facial features do not match.",
       });
     }
-  } catch (err) {
-    console.error("Verification Error:", err);
+
+    const now = new Date();
+
+    user.lastActiveDate = now;
+    user.status = "ACTIVE";
+    user.inheritanceStatus = "ACTIVE";
+    user.inactivityWarningCount = 0;
+    user.lastTierNotified = 0;
+
+    // Save verification record with confidence score
+    user.verificationHistory.unshift({
+      timestamp: now,
+      status: "Verified",
+      method: "Face Biometrics",
+      confidenceScore: Number(confidenceScore.toFixed(2)),
+    });
+
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      match: true,
+      message: "Identity verified! Heartbeat timer reset successfully.",
+      lastActiveDate: user.lastActiveDate,
+      confidenceScore: Number(confidenceScore.toFixed(2)),
+    });
+  } catch (error) {
+    console.error("Face verification error:", error);
+
     return res.status(500).json({
       success: false,
-      message: err.message || "Server error during face verification.",
+      message: "Server error during face verification.",
     });
   }
 });
 
-// GET /history
+// GET /api/biometrics/history?ownerId=...
 router.get("/history", async (req, res) => {
   try {
     const { ownerId } = req.query;
 
     if (!ownerId) {
-      return res.status(400).json({ success: false, message: "Missing ownerId parameter." });
+      return res.status(400).json({
+        success: false,
+        message: "Missing ownerId parameter.",
+      });
     }
 
     const user = await User.findById(ownerId).select(
@@ -134,20 +182,35 @@ router.get("/history", async (req, res) => {
     );
 
     if (!user) {
-      return res.status(404).json({ success: false, message: "User not found." });
+      return res.status(404).json({
+        success: false,
+        message: "User not found.",
+      });
     }
 
     return res.status(200).json({
       success: true,
       data: {
         status: user.status || "ACTIVE",
-        lastActiveDate: user.lastActiveDate || null,
-        history: user.verificationHistory || [],
+        lastActiveDate: user.lastActiveDate,
+        history: (user.verificationHistory || []).map((record) => ({
+          verifiedAt: record.timestamp,
+          method: record.method,
+          status: record.status,
+          confidenceScore:
+            record.confidenceScore != null
+              ? `${record.confidenceScore.toFixed(2)}%`
+              : null,
+        })),
       },
     });
-  } catch (err) {
-    console.error("Fetch History Error:", err);
-    return res.status(500).json({ success: false, message: err.message });
+  } catch (error) {
+    console.error("Fetch biometric history error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not fetch verification history.",
+    });
   }
 });
 
